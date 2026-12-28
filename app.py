@@ -2,8 +2,7 @@ import os
 import json
 import time
 import asyncio
-import base64
-import webbrowser
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,14 +14,6 @@ DEEPSEEK_URL = os.environ.get("DEEPSEEK_URL", "https://chat.deepseek.com").strip
 DATA_DIR = os.path.join(os.path.expanduser("~"), ".deepseek-openai-api")
 PROFILE_DIR = os.path.join(DATA_DIR, "browser_profile")
 os.makedirs(PROFILE_DIR, exist_ok=True)
-
-app = FastAPI(title="DeepSeek OpenAI API")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 _LOCK = asyncio.Lock()
 _PW = None
@@ -43,13 +34,31 @@ async def _ensure_page():
     _CONTEXT = await _PW.chromium.launch_persistent_context(
         user_data_dir=PROFILE_DIR,
         headless=False,
-        viewport={"width": 1280, "height": 800},
+        viewport={"width": 1280, "height": 820},
         args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
     )
     _PAGE = _CONTEXT.pages[0] if _CONTEXT.pages else await _CONTEXT.new_page()
     await _PAGE.goto(DEEPSEEK_URL, wait_until="domcontentloaded", timeout=60000)
-    await asyncio.sleep(1.5)
     return _PAGE
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    try:
+        async with _LOCK:
+            await _ensure_page()
+    except Exception as e:
+        print(f"Не удалось сразу открыть окно DeepSeek: {e}")
+    yield
+
+
+app = FastAPI(title="DeepSeek Local OpenAI API", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 def _check_auth(request: Request):
@@ -98,11 +107,6 @@ async def _send_via_live_page(prompt: str) -> str:
                 elif last_text and (time.time() - stable_since) >= 2.5:
                     break
         return last_text or "(empty response)"
-
-
-async def _shot_b64(page) -> str:
-    raw = await page.screenshot(type="png")
-    return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
 
 
 @app.get("/health")
@@ -177,124 +181,37 @@ async def chat_completions(request: Request):
     }
 
 
-@app.post("/ui/action")
-async def ui_action(request: Request):
-    body = await request.json()
-    act = body.get("action")
-    try:
-        async with _LOCK:
-            page = await _ensure_page()
-            if act == "open":
-                msg = f"Открыто: {page.url}"
-            elif act == "click":
-                x = float(body.get("x", 0))
-                y = float(body.get("y", 0))
-                await page.mouse.click(x, y)
-                await asyncio.sleep(0.8)
-                msg = f"Клик ({int(x)}, {int(y)}) | {page.url}"
-            elif act == "type":
-                await page.keyboard.type(str(body.get("text", "")))
-                await asyncio.sleep(0.3)
-                msg = "Текст введён"
-            elif act == "enter":
-                await page.keyboard.press("Enter")
-                await asyncio.sleep(1.2)
-                msg = f"Enter | {page.url}"
-            elif act == "newchat":
-                await page.goto(DEEPSEEK_URL, wait_until="domcontentloaded", timeout=60000)
-                await asyncio.sleep(1.0)
-                msg = "Новый чат открыт"
-            else:
-                return JSONResponse({"error": "Unknown action"}, status_code=400)
-            img = await _shot_b64(page)
-            return {"ok": True, "message": msg, "image": img}
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
-
-
-INDEX_HTML = f"""<!doctype html>
-<html lang="ru">
-<head>
-<meta charset="utf-8">
-<title>DeepSeek Local OpenAI API</title>
-<style>
-  body{{margin:0;padding:16px;background:#0f1117;color:#e6eaf2;font-family:system-ui,sans-serif;font-size:14px}}
-  h2{{margin:0 0 8px}}
-  .info{{padding:10px 12px;background:#171a23;border:1px solid #262b38;border-radius:8px;margin-bottom:10px}}
-  code{{background:#0f1117;padding:2px 6px;border-radius:4px}}
-  .row{{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}}
-  input{{background:#171a23;color:#e6eaf2;border:1px solid #262b38;border-radius:6px;padding:7px 10px;min-width:220px}}
-  button{{background:#4f8cff;color:#fff;border:0;border-radius:6px;padding:8px 12px;cursor:pointer;font-weight:600}}
-  button.sec{{background:#262b38}}
-  #status{{padding:6px 10px;background:#171a23;border:1px solid #262b38;border-radius:6px;margin-bottom:10px;font-family:monospace}}
-  #screen{{max-width:100%;border:1px solid #262b38;border-radius:6px;cursor:crosshair;display:block;background:#000}}
-</style>
-</head>
-<body>
-  <h2>DeepSeek Local OpenAI API</h2>
-  <div class="info">
-    Base URL: <code>http://{HOST}:{PORT}/v1</code> &nbsp;|&nbsp; Model: <code>deepseek-web</code> &nbsp;|&nbsp; API Key: любой
-  </div>
-  <div class="row">
-    <button onclick="act('open')">Открыть / Обновить экран</button>
-    <button class="sec" onclick="act('newchat')">Новый чат</button>
-  </div>
-  <div id="status">Нажми «Открыть / Обновить экран» и войди в аккаунт DeepSeek. Сессия сохраняется автоматически.</div>
-  <div class="row">
-    <input id="txt" type="text" placeholder="Текст (email / пароль / код)" style="flex:1">
-    <button onclick="act('type',{{text:document.getElementById('txt').value}})">Ввести</button>
-    <button class="sec" onclick="act('enter')">Enter</button>
-  </div>
-  <img id="screen" width="1280" alt="Экран браузера появится здесь" />
-<script>
-const statusEl = document.getElementById('status');
-const screenEl = document.getElementById('screen');
-async function act(action, extra={{}}) {{
-  statusEl.textContent = 'Выполняю: ' + action + '...';
-  try {{
-    const r = await fetch('/ui/action', {{
-      method: 'POST',
-      headers: {{ 'Content-Type': 'application/json' }},
-      body: JSON.stringify({{ action, ...extra }})
-    }});
-    const d = await r.json();
-    if (!r.ok || !d.ok) {{
-      statusEl.textContent = 'Ошибка: ' + (d.detail || d.error || r.status);
-      return;
-    }}
-    if (d.image) screenEl.src = d.image;
-    statusEl.textContent = d.message || 'OK';
-  }} catch (e) {{
-    statusEl.textContent = 'Ошибка сети: ' + e;
-  }}
-}}
-screenEl.addEventListener('click', (e) => {{
-  if (!screenEl.naturalWidth) return;
-  const rect = screenEl.getBoundingClientRect();
-  const x = (e.clientX - rect.left) * (screenEl.naturalWidth / rect.width);
-  const y = (e.clientY - rect.top) * (screenEl.naturalHeight / rect.height);
-  act('click', {{ x, y }});
-}});
-</script>
-</body>
-</html>
-"""
+@app.post("/new-chat")
+async def new_chat():
+    async with _LOCK:
+        page = await _ensure_page()
+        await page.goto(DEEPSEEK_URL, wait_until="domcontentloaded", timeout=60000)
+    return {"ok": True}
 
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    return INDEX_HTML
+    return f"""<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>DeepSeek Local API</title>
+<style>body{{margin:0;padding:24px;background:#0f1117;color:#e6eaf2;font-family:system-ui,sans-serif}}
+code{{background:#171a23;padding:2px 6px;border-radius:4px}}
+button{{background:#4f8cff;color:#fff;border:0;border-radius:6px;padding:8px 14px;cursor:pointer;font-weight:600}}</style>
+</head><body>
+<h2>DeepSeek Local OpenAI API работает</h2>
+<p>Войди в аккаунт в открывшемся окне Chromium с <b>chat.deepseek.com</b>.</p>
+<p>Base URL: <code>http://{HOST}:{PORT}/v1</code><br>
+Model: <code>deepseek-web</code><br>
+API Key: <code>любой</code></p>
+<button onclick="fetch('/new-chat',{{method:'POST'}})">Новый чат</button>
+</body></html>"""
 
 
 if __name__ == "__main__":
     import uvicorn
     url = f"http://{HOST}:{PORT}"
-    print(f"\n=== DeepSeek Local OpenAI API ===")
-    print(f"Открой в любом браузере для входа: {url}")
-    print(f"Base URL для программ:             {url}/v1")
-    print(f"Model:                             deepseek-web\n")
-    try:
-        webbrowser.open(url)
-    except Exception:
-        pass
+    print("\n=== DeepSeek Local OpenAI API ===")
+    print(f"Base URL: {url}/v1")
+    print(f"Model:    deepseek-web")
+    print(f"API Key:  любой")
+    print(f"Статус:   {url}\n")
     uvicorn.run(app, host=HOST, port=PORT)

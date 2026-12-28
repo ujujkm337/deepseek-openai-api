@@ -209,9 +209,18 @@ API Key: <code>любой</code></p>
 if __name__ == "__main__":
     import uvicorn
     url = f"http://{HOST}:{PORT}"
-    print("\n=== DeepSeek Local OpenAI API ===")
-    print(f"Base URL: {url}/v1")
-    print(f"Model:    deepseek-web")
-    print(f"API Key:  любой")
-    print(f"Статус:   {url}\n")
+    print("=" * 56)
+    print("  DeepSeek Local OpenAI API")
+    print("=" * 56)
+    print("1. Сейчас откроется окно браузера с chat.deepseek.com.")
+    print("2. Войди в свой аккаунт DeepSeek (один раз — сессия сохранится).")
+    print("3. НЕ закрывай это окно и консоль (можно просто свернуть).")
+    print("")
+    print("Данные для подключения в Kilo Code / OpenCode / Cline / др.:")
+    print(f"  Base URL: {url}/v1")
+    print("  Model:    deepseek-web")
+    print("  API Key:  любой (например, local)")
+    print("")
+    print(f"Статус / Новый чат: {url}")
+    print("=" * 56 + "\n")
     uvicorn.run(app, host=HOST, port=PORT)

@@ -39,6 +39,14 @@ async def _ensure_page():
     )
     _PAGE = _CONTEXT.pages[0] if _CONTEXT.pages else await _CONTEXT.new_page()
     await _PAGE.goto(DEEPSEEK_URL, wait_until="domcontentloaded", timeout=60000)
+    await asyncio.sleep(1.5)
+    try:
+        if await _PAGE.locator("textarea").count() > 0:
+            print("✅ Аккаунт DeepSeek уже авторизован — API готов к работе!")
+        else:
+            print("ℹ️ Войди в аккаунт в открывшемся окне Chromium.")
+    except Exception:
+        pass
     return _PAGE
 
 

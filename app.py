@@ -44,6 +44,11 @@ def _provider_config(provider: str | None) -> dict[str, Any]:
             "model_aliases": ("qwen-web", "qwen-chat", "qwen-coder", "qwen-plus", "qwen-max"),
             "input_selector": "textarea.message-input-textarea",
             "answer_count_selector": ".chat-response-message",
+            "send_button_selectors": (
+                ".message-input-right-button-send button.send-button",
+                ".chat-prompt-send-button button.send-button",
+                "button.send-button",
+            ),
             "profile_dir_name": "browser_profile_qwen",
         }
     return {
@@ -54,6 +59,7 @@ def _provider_config(provider: str | None) -> dict[str, Any]:
         "model_aliases": ("deepseek-web", "deepseek-chat", "deepseek-reasoner", "deepseek-coder"),
         "input_selector": "textarea",
         "answer_count_selector": ".ds-markdown",
+        "send_button_selectors": (),
         "profile_dir_name": "browser_profile",
     }
 
@@ -92,6 +98,7 @@ MAX_PROMPT_CHARS = int(os.environ.get("MAX_PROMPT_CHARS", "24000"))
 MODEL_ALIASES = tuple(_PROVIDER_CFG["model_aliases"])
 INPUT_SELECTOR = str(_PROVIDER_CFG["input_selector"])
 ANSWER_COUNT_SELECTOR = str(_PROVIDER_CFG["answer_count_selector"])
+SEND_BUTTON_SELECTORS = tuple(_PROVIDER_CFG.get("send_button_selectors", ()))
 
 # Дельта-отправка: на первом сообщении (или после /new-chat) шлём весь контекст
 # (инструкция инструментов + система + история), на следующих шагах — только новые
@@ -1332,6 +1339,15 @@ _COUNT_ANSWERS_JS = r"""
 """
 
 
+_LOGIN_BUTTON_JS = r"""
+() => {
+  const wanted = new Set(['войти', 'log in', 'login', 'sign in']);
+  const els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+  return els.some((el) => wanted.has((el.innerText || el.textContent || '').trim().toLowerCase()));
+}
+"""
+
+
 def _input_selectors() -> tuple[str, ...]:
     selectors: list[str] = []
     for selector in (INPUT_SELECTOR, "textarea"):
@@ -1352,6 +1368,37 @@ async def _fill_input(page, prompt: str) -> None:
         raise last_exc
 
 
+async def _login_button_visible(page) -> bool:
+    """Видна ли кнопка входа (для Qwen гостевой ввод может не отправляться)."""
+    if PROVIDER != "qwen":
+        return False
+    try:
+        return bool(await page.evaluate(_LOGIN_BUTTON_JS))
+    except Exception:
+        return False
+
+
+async def _submit_prompt(page) -> None:
+    """Отправляет заполненный промпт.
+
+    DeepSeek отправляется по Enter, а у Qwen Enter в textarea сообщение не шлёт —
+    там нужно кликнуть кнопку ``button.send-button`` (появляется после ввода текста).
+    """
+    for _attempt in range(10):
+        for selector in SEND_BUTTON_SELECTORS:
+            try:
+                locator = page.locator(selector)
+                if await locator.count() > 0:
+                    await locator.first.click(timeout=3000)
+                    return
+            except Exception:
+                continue
+        if not SEND_BUTTON_SELECTORS:
+            break
+        await asyncio.sleep(0.2)
+    await page.keyboard.press("Enter")
+
+
 async def _log_auth_state(page) -> bool:
     authorized = False
     for selector in _input_selectors():
@@ -1361,6 +1408,12 @@ async def _log_auth_state(page) -> bool:
                 break
         except Exception:
             continue
+    if authorized and await _login_button_visible(page):
+        _log(
+            f"⚠️ В окне {PROVIDER_LABEL} видна кнопка входа: сначала войди в аккаунт — "
+            "без входа запрос может отклоняться («нет разрешения на доступ»)"
+        )
+        return False
     if authorized:
         _log(f"✅ Поле ввода {PROVIDER_LABEL} найдено — можно отправлять запросы")
     else:
@@ -1480,9 +1533,17 @@ async def _collect_via_live_page(
             prev_count = int(await page.evaluate(_COUNT_ANSWERS_JS, {"provider": PROVIDER}) or 0)
         except Exception as exc:
             raise DeepSeekUIError(f"Не удалось прочитать DOM {PROVIDER_LABEL}: {exc}") from exc
+        if await _login_button_visible(page):
+            raise DeepSeekUIError(
+                f"{PROVIDER_LABEL} требует вход: в открывшемся окне Chromium нажми «Войти», "
+                "авторизуйся и повтори запрос. Без входа отправка может отклоняться "
+                "ошибкой «нет разрешения на доступ»."
+            )
         try:
             await _fill_input(page, prompt)
-            await page.keyboard.press("Enter")
+            await _submit_prompt(page)
+        except DeepSeekUIError:
+            raise
         except Exception as exc:
             raise DeepSeekUIError(f"Не удалось отправить сообщение в {PROVIDER_LABEL}: {exc}") from exc
 

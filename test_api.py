@@ -583,6 +583,7 @@ class ProviderConfigTest(unittest.TestCase):
         self.assertIn("qwen-web", cfg["model_aliases"])
         self.assertEqual(cfg["input_selector"], "textarea.message-input-textarea")
         self.assertEqual(cfg["answer_count_selector"], ".chat-response-message")
+        self.assertIn("button.send-button", cfg["send_button_selectors"])
         self.assertEqual(cfg["profile_dir_name"], "browser_profile_qwen")
 
     def test_deepseek_provider_config_and_unknown_fallback(self):
@@ -593,6 +594,7 @@ class ProviderConfigTest(unittest.TestCase):
         self.assertEqual(cfg["model"], "deepseek-web")
         self.assertEqual(cfg["input_selector"], "textarea")
         self.assertEqual(cfg["answer_count_selector"], ".ds-markdown")
+        self.assertEqual(cfg["send_button_selectors"], ())
         self.assertEqual(api._provider_config("unknown")["name"], "deepseek")
         self.assertEqual(api._provider_config(None)["name"], "deepseek")
 
@@ -602,6 +604,56 @@ class ProviderConfigTest(unittest.TestCase):
         self.assertIn(".qwen-markdown", api._READ_ANSWER_JS)
         self.assertIn(".chat-response-message", api._COUNT_ANSWERS_JS)
         self.assertIn(".qwen-markdown", api._COUNT_ANSWERS_JS)
+        self.assertIn("войти", api._LOGIN_BUTTON_JS)
+
+    def _fake_page_for_submit(self):
+        state = {"clicked": False, "pressed": []}
+
+        class _FakeFirst:
+            async def click(self, **kwargs):  # noqa: ARG002
+                state["clicked"] = True
+
+        class _FakeLocator:
+            def __init__(self):
+                self.first = _FakeFirst()
+
+            async def count(self):
+                return 1
+
+        class _FakeKeyboard:
+            async def press(self, key):
+                state["pressed"].append(key)
+
+        class _FakePage:
+            def __init__(self):
+                self.keyboard = _FakeKeyboard()
+
+            def locator(self, selector):  # noqa: ARG002
+                return _FakeLocator()
+
+        return _FakePage(), state
+
+    def test_submit_prompt_clicks_send_button_when_configured(self):
+        page, state = self._fake_page_for_submit()
+        original = api.SEND_BUTTON_SELECTORS
+        api.SEND_BUTTON_SELECTORS = ("button.send-button",)
+        try:
+            asyncio.run(api._submit_prompt(page))
+        finally:
+            api.SEND_BUTTON_SELECTORS = original
+        self.assertTrue(state["clicked"])
+        self.assertEqual(state["pressed"], [])
+
+    def test_submit_prompt_falls_back_to_enter_without_send_selectors(self):
+        page, state = self._fake_page_for_submit()
+        original = api.SEND_BUTTON_SELECTORS
+        api.SEND_BUTTON_SELECTORS = ()
+        try:
+            asyncio.run(api._submit_prompt(page))
+        finally:
+            api.SEND_BUTTON_SELECTORS = original
+        self.assertFalse(state["clicked"])
+        self.assertEqual(state["pressed"], ["Enter"])
 
 
 # ---------------------------------------------------------------------------

@@ -42,8 +42,8 @@ async def _ensure_page():
 
     _CONTEXT = await _PW.chromium.launch_persistent_context(
         user_data_dir=PROFILE_DIR,
-        headless=True,
-        viewport={"width": 1280, "height": 760},
+        headless=False,
+        viewport={"width": 1280, "height": 800},
         args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
     )
     _PAGE = _CONTEXT.pages[0] if _CONTEXT.pages else await _CONTEXT.new_page()

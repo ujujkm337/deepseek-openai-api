@@ -15,9 +15,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import unittest
+from contextlib import redirect_stdout
 
 os.environ.setdefault("HEADLESS", "1")  # тесты никогда не открывают браузер
 
@@ -275,6 +277,37 @@ class ParseToolCallsTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"path": "a.py"})
 
+    # --- неэкранированные кавычки внутри значений -------------------------
+    def test_unescaped_quotes_in_bash_command_from_report(self):
+        raw = '<<<TOOL_CALL>>>{"name":"bash","arguments":{"command":""hi" | Set-Content -Path example.txt -Encoding utf8","description":"Creates example.txt with content"}}<<<END_TOOL_CALL>>>'
+        clean, calls = api.parse_tool_calls(raw)
+        self.assertEqual(clean, "")
+        self.assert_one_call(
+            calls,
+            "bash",
+            {
+                "command": '"hi" | Set-Content -Path example.txt -Encoding utf8',
+                "description": "Creates example.txt with content",
+            },
+        )
+
+    def test_unescaped_quotes_and_newlines_in_patch(self):
+        raw = (
+            '<<<TOOL_CALL>>>{"name":"patch","arguments":{"path":"a.py",'
+            '"patch":"*** Begin Patch\n@@\n-print("old")\n+print("new", {"x": 1})\n*** End Patch"}}'
+            "<<<END_TOOL_CALL>>>"
+        )
+        clean, calls = api.parse_tool_calls(raw)
+        self.assertEqual(clean, "")
+        self.assert_one_call(
+            calls,
+            "patch",
+            {
+                "path": "a.py",
+                "patch": '*** Begin Patch\n@@\n-print("old")\n+print("new", {"x": 1})\n*** End Patch',
+            },
+        )
+
 
 # ---------------------------------------------------------------------------
 # 2. StreamGuard — защита SSE от утечки служебных тегов
@@ -427,7 +460,118 @@ class MessagesToPromptTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 4. HTTP-интеграция (DeepSeek замокан)
+# 4. Дельта-отправка в живое окно (без повторной отправки истории и схем)
+# ---------------------------------------------------------------------------
+class DeltaSendTest(unittest.TestCase):
+    def setUp(self):
+        self._orig_primed = api._PRIMED_COUNT
+        self._orig_delta = api.DELTA_SEND
+        self._orig_reminder = api.DELTA_TOOLS_REMINDER
+        api._reset_conversation()
+        api.DELTA_SEND = True
+        api.DELTA_TOOLS_REMINDER = True
+        self.tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file from disk",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                },
+            }
+        ]
+        self.first_messages = [
+            {"role": "system", "content": "Ты помощник."},
+            {"role": "user", "content": "прочитай app.py"},
+        ]
+        self.second_messages = self.first_messages + [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": '{"path":"app.py"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "name": "read_file", "content": "print('hi')"},
+        ]
+
+    def tearDown(self):
+        api.DELTA_SEND = self._orig_delta
+        api.DELTA_TOOLS_REMINDER = self._orig_reminder
+        api._PRIMED_COUNT = self._orig_primed
+
+    def test_first_step_sends_full_prime_and_marks_primed(self):
+        prompt, is_full = api._prepare_window_prompt(self.first_messages, self.tools, "auto")
+        self.assertTrue(is_full)
+        self.assertIn("[TOOL CALLING]", prompt)
+        self.assertIn("[SYSTEM]\nТы помощник.", prompt)
+        self.assertIn("прочитай app.py", prompt)
+        self.assertIn("Read a file from disk", prompt)
+        self.assertEqual(api._PRIMED_COUNT, 2)
+
+    def test_second_step_sends_only_new_tool_result(self):
+        api._prepare_window_prompt(self.first_messages, self.tools, "auto")
+        prompt, is_full = api._prepare_window_prompt(self.second_messages, self.tools, "auto")
+        self.assertFalse(is_full)
+        self.assertIn("[TOOL RESULT name=read_file id=call_1]\nprint('hi')", prompt)
+        self.assertIn("Продолжай работу", prompt)
+        self.assertNotIn("[SYSTEM]", prompt)
+        self.assertNotIn("прочитай app.py", prompt)
+        self.assertNotIn("Read a file from disk", prompt)
+        self.assertEqual(api._PRIMED_COUNT, 4)
+
+    def test_same_length_retry_is_full_prime(self):
+        api._prepare_window_prompt(self.first_messages, self.tools, "auto")
+        prompt, is_full = api._prepare_window_prompt(self.first_messages, self.tools, "auto")
+        self.assertTrue(is_full)
+        self.assertIn("[SYSTEM]\nТы помощник.", prompt)
+        self.assertEqual(api._PRIMED_COUNT, 2)
+
+    def test_delta_disabled_always_full_prime(self):
+        api.DELTA_SEND = False
+        api._prepare_window_prompt(self.first_messages, self.tools, "auto")
+        prompt, is_full = api._prepare_window_prompt(self.second_messages, self.tools, "auto")
+        self.assertTrue(is_full)
+        self.assertIn("[SYSTEM]\nТы помощник.", prompt)
+        self.assertIn("Read a file from disk", prompt)
+        self.assertIn("[TOOL RESULT name=read_file id=call_1]\nprint('hi')", prompt)
+        self.assertEqual(api._PRIMED_COUNT, 4)
+
+    def test_reset_forces_full_prime_again(self):
+        api._prepare_window_prompt(self.first_messages, self.tools, "auto")
+        api._reset_conversation()
+        prompt, is_full = api._prepare_window_prompt(self.second_messages, self.tools, "auto")
+        self.assertTrue(is_full)
+        self.assertIn("[SYSTEM]\nТы помощник.", prompt)
+        self.assertIn("Read a file from disk", prompt)
+        self.assertEqual(api._PRIMED_COUNT, 4)
+
+    def test_log_tool_results_respects_since_and_truncates(self):
+        messages = [
+            {"role": "user", "content": "x"},
+            {"role": "tool", "tool_call_id": "call_1", "name": "read_file", "content": "ok"},
+            {"role": "tool", "tool_call_id": "call_2", "name": "bash", "content": "x" * 120},
+        ]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            count = api._log_tool_results(messages, since=1)
+        out = buf.getvalue()
+        self.assertEqual(count, 2)
+        self.assertIn("TOOL RESULT read_file id=call_1: ok", out)
+        self.assertIn("TOOL RESULT bash id=call_2: " + "x" * 80 + "…", out)
+        self.assertNotIn("x" * 81, out)
+
+
+# ---------------------------------------------------------------------------
+# 5. HTTP-интеграция (DeepSeek замокан)
 # ---------------------------------------------------------------------------
 class _FakeLocator:
     def __init__(self, count: int) -> None:
@@ -457,12 +601,18 @@ class ChatCompletionsHttpTest(unittest.TestCase):
         self._orig_collect = api._collect_via_live_page
         self._orig_ensure_page = api._ensure_page
         self._orig_api_key = api.API_KEY
+        self._orig_primed = api._PRIMED_COUNT
+        self._orig_delta = api.DELTA_SEND
+        self._orig_reminder = api.DELTA_TOOLS_REMINDER
 
         async def _ready() -> None:
             return None
 
         api._ensure_ready = _ready
         api.API_KEY = ""
+        api.DELTA_SEND = True
+        api.DELTA_TOOLS_REMINDER = True
+        api._reset_conversation()
         self.client = TestClient(api.app)
 
     def tearDown(self):
@@ -470,6 +620,9 @@ class ChatCompletionsHttpTest(unittest.TestCase):
         api._collect_via_live_page = self._orig_collect
         api._ensure_page = self._orig_ensure_page
         api.API_KEY = self._orig_api_key
+        api.DELTA_SEND = self._orig_delta
+        api.DELTA_TOOLS_REMINDER = self._orig_reminder
+        api._PRIMED_COUNT = self._orig_primed
 
     def _mock_deepseek(self, snapshots: list[str], final: str | None = None) -> None:
         """Мок _collect_via_live_page: отдаёт снапшоты текста, как это делает окно DeepSeek."""
@@ -566,6 +719,63 @@ class ChatCompletionsHttpTest(unittest.TestCase):
         response = self.client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "x"}]})
         self.assertEqual(response.status_code, 503)
         self.assertIn("поле ввода", response.json()["error"]["message"])
+
+    def test_delta_second_step_sends_only_tool_result(self):
+        prompts: list[str] = []
+
+        async def _collect(prompt: str, on_snapshot=None) -> str:  # noqa: ARG001
+            prompts.append(prompt)
+            return "ок"
+
+        api._collect_via_live_page = _collect
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file from disk",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+                },
+            }
+        ]
+        first_messages = [
+            {"role": "system", "content": "Ты помощник."},
+            {"role": "user", "content": "прочитай app.py"},
+        ]
+        first = self.client.post(
+            "/v1/chat/completions", json={"messages": first_messages, "tools": tools, "tool_choice": "auto"}
+        )
+        self.assertEqual(first.status_code, 200, first.text)
+
+        second_messages = first_messages + [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": '{"path":"app.py"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "name": "read_file", "content": "print('hi')"},
+        ]
+        second = self.client.post(
+            "/v1/chat/completions", json={"messages": second_messages, "tools": tools, "tool_choice": "auto"}
+        )
+        self.assertEqual(second.status_code, 200, second.text)
+
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("[TOOL CALLING]", prompts[0])
+        self.assertIn("[SYSTEM]\nТы помощник.", prompts[0])
+        self.assertIn("прочитай app.py", prompts[0])
+        self.assertNotIn("[SYSTEM]", prompts[1])
+        self.assertNotIn("прочитай app.py", prompts[1])
+        self.assertNotIn("Read a file from disk", prompts[1])
+        self.assertIn("[TOOL RESULT name=read_file id=call_1]\nprint('hi')", prompts[1])
+        self.assertLess(len(prompts[1]), len(prompts[0]))
+        self.assertEqual(api._PRIMED_COUNT, len(second_messages))
 
     # --- stream -----------------------------------------------------------
     def test_stream_plain_text(self):
@@ -712,6 +922,27 @@ class ChatCompletionsHttpTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertTrue(response.json()["ok"])
         self.assertEqual(page.goto_calls, [api.DEEPSEEK_URL])
+
+    def test_new_chat_resets_delta_state(self):
+        api._PRIMED_COUNT = 3
+        page = _FakePage()
+
+        async def _fake_ensure_page():
+            return page
+
+        api._ensure_page = _fake_ensure_page
+        original_sleep = api.asyncio.sleep
+
+        async def _fast_sleep(_seconds: float) -> None:
+            return None
+
+        api.asyncio.sleep = _fast_sleep
+        try:
+            response = self.client.post("/new-chat")
+        finally:
+            api.asyncio.sleep = original_sleep
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(api._PRIMED_COUNT, 0)
 
 
 if __name__ == "__main__":

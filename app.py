@@ -52,11 +52,29 @@ MAX_PROMPT_CHARS = int(os.environ.get("MAX_PROMPT_CHARS", "24000"))
 
 MODEL_ALIASES = ("deepseek-web", "deepseek-chat", "deepseek-reasoner", "deepseek-coder")
 
+# Дельта-отправка: на первом сообщении (или после /new-chat) шлём весь контекст
+# (инструкция инструментов + система + история), на следующих шагах — только новые
+# сообщения (role="tool" / новая реплика user). Это убирает дублирование ~28 КБ схем
+# инструментов и истории в один живой чат на каждом шаге агента.
+DELTA_SEND = os.environ.get("DELTA_SEND", "1").strip().lower() not in ("0", "false", "no", "off")
+# На дельта-шагах — короткое напоминание о формате вызова инструментов (без 27 схем),
+# чтобы цикл агента не «забывал» формат. Отключи (0), если нужны строго только новые сообщения.
+DELTA_TOOLS_REMINDER = os.environ.get("DELTA_TOOLS_REMINDER", "1").strip().lower() not in ("0", "false", "no", "off")
+
+# Подключение к УЖЕ ОТКРЫТОМУ браузеру пользователя через CDP (Chrome DevTools Protocol).
+# Включается при BROWSER_MODE=cdp или непустом CDP_URL. Если подключиться не удалось —
+# происходит автоматический откат на локальный Chromium (запасной режим).
+_CDP_URL_RAW = os.environ.get("CDP_URL", "").strip()
+_CDP_MODE = os.environ.get("BROWSER_MODE", "").strip().lower() == "cdp"
+CDP_URL = _CDP_URL_RAW or ("http://127.0.0.1:9222" if _CDP_MODE else "")
+
 _LOCK = asyncio.Lock()
 _PLAYWRIGHT = None
+_BROWSER = None          # для режима CDP (connect_over_cdp)
 _CONTEXT = None
 _PAGE = None
 _REQUEST_COUNT = 0
+_PRIMED_COUNT = 0        # сколько сообщений уже отправлено в текущий живой чат
 
 
 class DeepSeekUIError(RuntimeError):
@@ -178,6 +196,226 @@ def _dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _lenient_json_string(s: str) -> str:
+    """Восстанавливает JSON со «сломанными» строками.
+
+    Главная проблема ответов DeepSeek Web — неэкранированные кавычки внутри значений
+    (например, в ``command`` / ``content`` / ``patch`` / ``code``). Сканер идёт посимвольно
+    и считает ``"`` внутри строки литеральной (экранирует её), если сразу за ней нет
+    структурного символа (``, : } ]``) или конца строки — иначе это закрывающая кавычка.
+
+    Пример реального сбоя:
+        {"command":""hi" | Set-Content -Path x -Encoding utf8"}
+      -> {"command":"\\"hi\\" | Set-Content -Path x -Encoding utf8"}
+    Корректный JSON на входе возвращается без изменений.
+    """
+    out: list[str] = []
+    in_string = False
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if in_string:
+            if c == "\\":
+                out.append(c)
+                if i + 1 < n:
+                    out.append(s[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if c == '"':
+                j = i + 1
+                while j < n and s[j] in " \t\r\n":
+                    j += 1
+                if j >= n or s[j] in ",:}]":
+                    out.append('"')
+                    in_string = False
+                else:
+                    out.append('\\"')
+                i += 1
+                continue
+            out.append(c)
+            i += 1
+            continue
+        if c == '"':
+            out.append('"')
+            in_string = True
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    if in_string:
+        out.append('"')
+    return "".join(out)
+
+
+class _LenientJsonParser:
+    """Рекурсивный lenient-парсер JSON с бэктрекингом для строк.
+
+    Нужен для сложного кода в ``edit``/``write``/``patch``: внутри строковых значений
+    встречаются неэкранированные кавычки, сырые переводы строк и невалидные escape-ы
+    (например, ``C:\\Users\\...``). Парсер перебирает кандидатов на закрывающую кавычку
+    строки и выбирает тот, который позволяет всему документу распарситься до конца.
+    """
+
+    def __init__(self, text: str) -> None:
+        self.s = text
+        self.n = len(text)
+
+    def parse(self) -> Any:
+        for value, end in self._value(0):
+            if self._ws(end) == self.n:
+                return value
+        raise ValueError("not lenient JSON")
+
+    def _ws(self, pos: int) -> int:
+        s = self.s
+        n = self.n
+        while pos < n and s[pos] in " \t\r\n":
+            pos += 1
+        return pos
+
+    def _value(self, pos: int):
+        pos = self._ws(pos)
+        if pos >= self.n:
+            return
+        c = self.s[pos]
+        if c == "{":
+            yield from self._object(pos)
+        elif c == "[":
+            yield from self._array(pos)
+        elif c == '"':
+            yield from self._string(pos)
+        elif c == "t" and self.s.startswith("true", pos):
+            yield True, pos + 4
+        elif c == "f" and self.s.startswith("false", pos):
+            yield False, pos + 5
+        elif c == "n" and self.s.startswith("null", pos):
+            yield None, pos + 4
+        elif c == "-" or c.isdigit():
+            m = re.match(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?", self.s[pos:])
+            if m:
+                raw = m.group(0)
+                value: Any = float(raw) if any(ch in raw for ch in ".eE") else int(raw)
+                yield value, pos + len(raw)
+
+    def _string(self, pos: int):
+        candidates: list[int] = []
+        structural: list[int] = []
+        i = pos + 1
+        while i < self.n:
+            if self.s[i] == '"':
+                backslashes = 0
+                j = i - 1
+                while j > pos and self.s[j] == "\\":
+                    backslashes += 1
+                    j -= 1
+                if backslashes % 2 == 0:
+                    candidates.append(i)
+                    nxt = self._ws(i + 1)
+                    if nxt >= self.n or self.s[nxt] in ",:}]":
+                        structural.append(i)
+            i += 1
+        structural_set = set(structural)
+        ordered = structural + [q for q in candidates if q not in structural_set]
+        for q in ordered:
+            yield self._decode_string(pos + 1, q), q + 1
+
+    def _decode_string(self, start: int, end: int) -> str:
+        out: list[str] = []
+        s = self.s
+        i = start
+        simple = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+        while i < end:
+            c = s[i]
+            if c != "\\":
+                out.append(c)
+                i += 1
+                continue
+            if i + 1 >= end:
+                out.append("\\")
+                i += 1
+                continue
+            nxt = s[i + 1]
+            if nxt == "u" and i + 6 <= end:
+                hexpart = s[i + 2 : i + 6]
+                if len(hexpart) == 4 and all(h in "0123456789abcdefABCDEF" for h in hexpart):
+                    code = int(hexpart, 16)
+                    # Суррогатная пара \uD83D\uDE00 -> один кодпоинт.
+                    if 0xD800 <= code <= 0xDBFF and s[i + 6 : i + 8] == "\\u" and i + 12 <= end:
+                        low_hex = s[i + 8 : i + 12]
+                        if len(low_hex) == 4 and all(h in "0123456789abcdefABCDEF" for h in low_hex):
+                            low = int(low_hex, 16)
+                            if 0xDC00 <= low <= 0xDFFF:
+                                out.append(chr(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)))
+                                i += 12
+                                continue
+                    out.append(chr(code))
+                    i += 6
+                    continue
+            if nxt in simple:
+                out.append(simple[nxt])
+            else:
+                # Невалидный escape (например, \U в пути) — оставляем как литеральный бэкслеш.
+                out.append("\\" + nxt)
+            i += 2
+        return "".join(out)
+
+    def _object(self, pos: int):
+        start = self._ws(pos + 1)
+        if start < self.n and self.s[start] == "}":
+            yield {}, start + 1
+            return
+        yield from self._object_members(start, {})
+
+    def _object_members(self, pos: int, obj: dict[str, Any]):
+        pos = self._ws(pos)
+        if pos >= self.n or self.s[pos] != '"':
+            return
+        for key, key_end in self._string(pos):
+            colon = self._ws(key_end)
+            if colon >= self.n or self.s[colon] != ":":
+                continue
+            for value, value_end in self._value(colon + 1):
+                after = self._ws(value_end)
+                new_obj = dict(obj)
+                new_obj[key] = value
+                if after < self.n and self.s[after] == "}":
+                    yield new_obj, after + 1
+                elif after < self.n and self.s[after] == ",":
+                    nxt = self._ws(after + 1)
+                    if nxt < self.n and self.s[nxt] == "}":
+                        yield new_obj, nxt + 1
+                    elif nxt < self.n and self.s[nxt] == '"':
+                        yield from self._object_members(nxt, new_obj)
+
+    def _array(self, pos: int):
+        start = self._ws(pos + 1)
+        if start < self.n and self.s[start] == "]":
+            yield [], start + 1
+            return
+        yield from self._array_items(start, [])
+
+    def _array_items(self, pos: int, items: list[Any]):
+        for value, value_end in self._value(pos):
+            after = self._ws(value_end)
+            new_items = items + [value]
+            if after < self.n and self.s[after] == "]":
+                yield new_items, after + 1
+            elif after < self.n and self.s[after] == ",":
+                nxt = self._ws(after + 1)
+                if nxt < self.n and self.s[nxt] == "]":
+                    yield new_items, nxt + 1
+                else:
+                    yield from self._array_items(nxt, new_items)
+
+
+def _lenient_parse_json(s: str) -> Any:
+    """Парсит весь документ как lenient JSON или бросает ValueError."""
+    return _LenientJsonParser(s).parse()
+
+
 def _repair_unescaped_quotes(s: str) -> str:
     """Чинит типичный баг DeepSeek Web: неэкранированные кавычки внутри значения 'command'."""
     def _fix(m: re.Match[str]) -> str:
@@ -204,9 +442,17 @@ def _try_json(text: Any) -> Any:
     except Exception:
         pass
     try:
+        return json.loads(_lenient_json_string(s))
+    except Exception:
+        pass
+    try:
         repaired = _repair_unescaped_quotes(s)
         if repaired != s:
             return json.loads(repaired)
+    except Exception:
+        pass
+    try:
+        return _lenient_parse_json(s)
     except Exception:
         pass
     if s.startswith("```"):
@@ -899,6 +1145,92 @@ def messages_to_prompt(messages: Any, tools: Any = None, tool_choice: Any = "aut
 
 
 # ---------------------------------------------------------------------------
+# Дельта-отправка: не дублируем историю и схемы инструментов на каждом шаге
+# ---------------------------------------------------------------------------
+def _reset_conversation() -> None:
+    """Сбрасывает состояние «прогретого» чата (новый чат / перезапуск окна)."""
+    global _PRIMED_COUNT
+    _PRIMED_COUNT = 0
+
+
+def _new_messages_for_window(messages: list, primed: int) -> list:
+    """Возвращает только новые сообщения, которых ещё нет в живом окне.
+
+    Assistant-сообщения исключаются: они являются зеркалом того, что DeepSeek уже
+    сгенерировал в окне, и повторная отправка создала бы дубликат в одном чате.
+    """
+    delta = messages[primed:] if 0 <= primed < len(messages) else list(messages)
+    keep: list = []
+    for m in delta:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "user").lower()
+        if role in ("user", "tool", "function"):
+            keep.append(m)
+    return keep
+
+
+_DELTA_REMINDER = (
+    "Продолжай работу. Если нужно вызвать инструмент — используй тот же формат "
+    "<<<TOOL_CALL>>>{\"name\":\"…\",\"arguments\":{…}}<<<END_TOOL_CALL>>> из инструкции выше."
+)
+
+
+def _prepare_window_prompt(
+    messages: Any, tools: Any, tool_choice: Any
+) -> tuple[str, bool]:
+    """Готовит промпт для отправки в окно DeepSeek.
+
+    Возвращает ``(prompt, is_full_prime)``. При ``DELTA_SEND`` на первом сообщении
+    (или после ``/new-chat``) отправляется весь контекст, а на следующих шагах —
+    только новые сообщения ``role="tool"`` / новая реплика ``user`` (без схем
+    инструментов и истории). Обновляет счётчик отправленных сообщений ``_PRIMED_COUNT``.
+    """
+    global _PRIMED_COUNT
+    msgs = [m for m in (messages or []) if isinstance(m, dict)]
+    n = len(msgs)
+    if not DELTA_SEND or _PRIMED_COUNT == 0 or n <= _PRIMED_COUNT:
+        prompt = messages_to_prompt(msgs, tools=tools, tool_choice=tool_choice)
+        _PRIMED_COUNT = n
+        return prompt, True
+    new = _new_messages_for_window(msgs, _PRIMED_COUNT)
+    if not new:
+        # Ничего нового для окна (только assistant-эхо) — перестраховываемся полной отправкой.
+        prompt = messages_to_prompt(msgs, tools=tools, tool_choice=tool_choice)
+        _PRIMED_COUNT = n
+        return prompt, True
+    prompt = messages_to_prompt(new, tools=None, tool_choice="auto")
+    if DELTA_TOOLS_REMINDER:
+        prompt = (prompt + "\n\n" + _DELTA_REMINDER) if prompt.strip() else _DELTA_REMINDER
+    _PRIMED_COUNT = n
+    return prompt, False
+
+
+def _log_tool_results(messages: Any, since: int = 0) -> int:
+    """Печатает краткую сводку входящих ``role="tool"`` (имя/id + ~80 симв. результата).
+
+    Возвращает количество залогированных результатов. ``since`` ограничивает вывод
+    только новыми сообщениями (для дельта-шага логируются только реально отправляемые).
+    """
+    count = 0
+    for idx, m in enumerate(messages or []):
+        if idx < since:
+            continue
+        if not isinstance(m, dict):
+            continue
+        if str(m.get("role") or "").lower() not in ("tool", "function"):
+            continue
+        count += 1
+        name = str(m.get("name") or "").strip()
+        call_id = str(m.get("tool_call_id") or m.get("id") or "").strip()
+        text = _content_to_text(m.get("content")).replace("\n", " ")
+        preview = (text[:80] + "…") if len(text) > 80 else text
+        label = f"{name}" + (f" id={call_id}" if call_id else "")
+        _log(f"↳ TOOL RESULT {label}: {preview}")
+    return count
+
+
+# ---------------------------------------------------------------------------
 # Браузер (Playwright) и работа с DOM chat.deepseek.com
 # ---------------------------------------------------------------------------
 _READ_ANSWER_JS = r"""
@@ -943,7 +1275,7 @@ async def _log_auth_state(page) -> bool:
 
 
 async def _ensure_page():
-    global _PLAYWRIGHT, _CONTEXT, _PAGE
+    global _PLAYWRIGHT, _BROWSER, _CONTEXT, _PAGE
     if _PAGE is not None and not _PAGE.is_closed():
         return _PAGE
     try:
@@ -955,35 +1287,57 @@ async def _ensure_page():
         ) from exc
     if _PLAYWRIGHT is None:
         _PLAYWRIGHT = await async_playwright().start()
-    if _CONTEXT is not None:
-        # Окно могли закрыть вручную — освобождаем профиль перед повторным запуском.
+
+    using_cdp = bool(CDP_URL)
+    if using_cdp:
+        # Подключаемся к уже открытому браузеру пользователя (минуем капчу/WAF Playwright).
         try:
-            await _CONTEXT.close()
-        except Exception:
-            pass
-    _log(f"Открываю Chromium (headless={HEADLESS}), профиль: {PROFILE_DIR}")
-    try:
+            _log(f"Подключаюсь к браузеру через CDP: {CDP_URL}")
+            _BROWSER = await _PLAYWRIGHT.chromium.connect_over_cdp(CDP_URL)
+            _reset_conversation()
+            if _BROWSER.contexts:
+                _CONTEXT = _BROWSER.contexts[0]
+            else:
+                _CONTEXT = await _BROWSER.new_context()
+            _PAGE = _CONTEXT.pages[0] if _CONTEXT.pages else await _CONTEXT.new_page()
+            _log("✅ Подключено через CDP к уже открытому браузеру пользователя")
+        except Exception as exc:
+            _log(f"⚠️ Не удалось подключиться через CDP ({exc}); откатываюсь на локальный Chromium")
+            using_cdp = False
+            _BROWSER = None
+
+    if not using_cdp:
+        if _CONTEXT is not None:
+            # Окно могли закрыть вручную — освобождаем профиль перед повторным запуском.
+            try:
+                await _CONTEXT.close()
+            except Exception:
+                pass
+        _reset_conversation()
+        _log(f"Открываю Chromium (headless={HEADLESS}), профиль: {PROFILE_DIR}")
         try:
-            _CONTEXT = await _PLAYWRIGHT.chromium.launch_persistent_context(
-                user_data_dir=PROFILE_DIR,
-                channel="chrome",
-                headless=HEADLESS,
-                viewport={"width": 1280, "height": 860},
-                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
-            )
-        except Exception:
-            _CONTEXT = await _PLAYWRIGHT.chromium.launch_persistent_context(
-                user_data_dir=PROFILE_DIR,
-                headless=HEADLESS,
-                viewport={"width": 1280, "height": 860},
-                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
-            )
-    except Exception as exc:
-        raise DeepSeekUIError(
-            "Не удалось открыть Chromium. Закрой все окна прошлого запуска "
-            f"и повтори попытку. Детали: {exc}"
-        ) from exc
-    _PAGE = _CONTEXT.pages[0] if _CONTEXT.pages else await _CONTEXT.new_page()
+            try:
+                _CONTEXT = await _PLAYWRIGHT.chromium.launch_persistent_context(
+                    user_data_dir=PROFILE_DIR,
+                    channel="chrome",
+                    headless=HEADLESS,
+                    viewport={"width": 1280, "height": 860},
+                    args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+                )
+            except Exception:
+                _CONTEXT = await _PLAYWRIGHT.chromium.launch_persistent_context(
+                    user_data_dir=PROFILE_DIR,
+                    headless=HEADLESS,
+                    viewport={"width": 1280, "height": 860},
+                    args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+                )
+        except Exception as exc:
+            raise DeepSeekUIError(
+                "Не удалось открыть Chromium. Закрой все окна прошлого запуска "
+                f"и повтори попытку. Детали: {exc}"
+            ) from exc
+        _PAGE = _CONTEXT.pages[0] if _CONTEXT.pages else await _CONTEXT.new_page()
+
     try:
         await _PAGE.goto(DEEPSEEK_URL, wait_until="domcontentloaded", timeout=60000)
     except Exception as exc:
@@ -1300,26 +1654,6 @@ async def chat_completions(request: Request):
     stream_options = body.get("stream_options")
     include_usage = bool(stream_options.get("include_usage")) if isinstance(stream_options, dict) else False
 
-    prompt = messages_to_prompt(messages, tools=tools, tool_choice=tool_choice)
-    if not prompt.strip():
-        return JSONResponse(
-            {"error": {"message": "Empty prompt: в messages нет текста", "type": "invalid_request_error"}},
-            status_code=400,
-        )
-
-    _log(
-        f"→ POST /v1/chat/completions #{_REQUEST_COUNT} | model={model} stream={stream} "
-        f"messages={len(messages)} tools={len(tools)} tool_choice={tool_choice!r} prompt={len(prompt)} симв."
-    )
-    if len(prompt) > MAX_PROMPT_CHARS:
-        _log(
-            f"⚠️ Промпт длинный ({len(prompt)} симв. > {MAX_PROMPT_CHARS}): "
-            "DeepSeek Web может обрезать контекст."
-        )
-
-    cid = f"chatcmpl-{int(time.time() * 1000)}"
-    created = int(time.time())
-
     try:
         await _ensure_ready()
     except DeepSeekUIError as exc:
@@ -1330,6 +1664,29 @@ async def chat_completions(request: Request):
         return JSONResponse(
             {"error": {"message": f"Playwright error: {exc}", "type": "deepseek_unavailable"}}, status_code=503
         )
+
+    primed_before = _PRIMED_COUNT
+    prompt, is_full_prime = _prepare_window_prompt(messages, tools, tool_choice)
+    if not prompt.strip():
+        return JSONResponse(
+            {"error": {"message": "Empty prompt: в messages нет текста", "type": "invalid_request_error"}},
+            status_code=400,
+        )
+
+    _log(
+        f"→ POST /v1/chat/completions #{_REQUEST_COUNT} | model={model} stream={stream} "
+        f"messages={len(messages)} tools={len(tools)} tool_choice={tool_choice!r} prompt={len(prompt)} симв."
+        f" {'[полная отправка]' if is_full_prime else '[дельта: только новые сообщения]'}"
+    )
+    _log_tool_results(messages, since=primed_before)
+    if len(prompt) > MAX_PROMPT_CHARS:
+        _log(
+            f"⚠️ Промпт длинный ({len(prompt)} симв. > {MAX_PROMPT_CHARS}): "
+            "DeepSeek Web может обрезать контекст."
+        )
+
+    cid = f"chatcmpl-{int(time.time() * 1000)}"
+    created = int(time.time())
 
     if stream:
         return StreamingResponse(
@@ -1383,6 +1740,7 @@ async def new_chat():
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"Не удалось открыть новый чат: {exc}") from exc
+    _reset_conversation()
     _log("🆕 Новый чат открыт")
     return {"ok": True}
 

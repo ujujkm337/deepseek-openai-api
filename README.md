@@ -188,6 +188,31 @@ Available tools:
 | `STABLE_SECONDS` | `3.0` | сколько текст должен не меняться, чтобы считать ответ готовым |
 | `POLL_INTERVAL` | `0.3` | период опроса DOM |
 | `MAX_PROMPT_CHARS` | `24000` | порог предупреждения о длинном промпте |
+| `DELTA_SEND` | `1` | дельта-отправка: полный контекст (инструкция инструментов + система + история) только на первом шаге или после `/new-chat`, дальше — только новые сообщения `role: "tool"` / `user` |
+| `DELTA_TOOLS_REMINDER` | `1` | на дельта-шагах добавлять короткое напоминание формата `<<<TOOL_CALL>>>...` без повторной отправки всех схем инструментов |
+| `BROWSER_MODE` | пусто | `cdp` — подключаться к уже открытому Chrome пользователя через CDP вместо запуска локального Chromium |
+| `CDP_URL` | пусто | адрес CDP, например `http://127.0.0.1:9222`; если задан, включается режим CDP |
+
+Для режима CDP полностью закройте Chrome и запустите его с отладочным портом, затем укажите
+`BROWSER_MODE=cdp` или `CDP_URL=http://127.0.0.1:9222` перед запуском `app.py`:
+
+```powershell
+# Windows (PowerShell)
+& "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 https://chat.deepseek.com
+$env:BROWSER_MODE = "cdp"
+python app.py
+```
+
+```bash
+# Linux/macOS
+google-chrome --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 https://chat.deepseek.com &
+BROWSER_MODE=cdp python app.py
+```
+
+Если Chrome не отдаёт отладочный порт на обычном профиле, используйте отдельный
+`--user-data-dir=...` и войдите в DeepSeek один раз в этом профиле. Если подключиться через CDP
+не удалось, `app.py` автоматически откатится на обычный локальный Chromium (`launch_persistent_context`,
+сначала через `channel="chrome"`, затем через bundled Chromium).
 
 ---
 
@@ -195,7 +220,7 @@ Available tools:
 
 ```bash
 python -m py_compile app.py
-python test_api.py               # 53 теста, unittest, без браузера и сети
+python test_api.py               # 63 теста, unittest, без браузера и сети
 # либо, если установлен pytest:
 pytest test_api.py -q
 ```
@@ -206,6 +231,9 @@ pytest test_api.py -q
   `string="false"`, HTML-сущности;
 * JSON-форматы `<<<TOOL_CALL>>>`, `<ds_tool_call>`, `<tool_call>`, `<function_call>` и XML-теги;
 * `messages_to_prompt` с `tools`, `tool_choice` и `role: "tool"`;
+* дельта-отправка: первый шаг — полный контекст, следующие — только новые сообщения,
+  сброс состояния после `/new-chat`;
+* неэкранированные кавычки и многострочный код внутри JSON `<<<TOOL_CALL>>>`;
 * `POST /v1/chat/completions` при `stream: false` и `stream: true`, включая отсутствие утечки
   DSML/`<<<TOOL_CALL` в SSE-поток;
 * коды ошибок (400/401/503) и служебные эндпоинты.

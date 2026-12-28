@@ -178,6 +178,20 @@ def _dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _repair_unescaped_quotes(s: str) -> str:
+    """Чинит типичный баг DeepSeek Web: неэкранированные кавычки внутри значения 'command'."""
+    def _fix(m: re.Match[str]) -> str:
+        prefix, val, suffix = m.group(1), m.group(2), m.group(3)
+        fixed = re.sub(r'(?<!\\)"', r'\\"', val)
+        return f"{prefix}{fixed}{suffix}"
+
+    return re.sub(
+        r'("(?:command|cmd|content|text)"\s*:\s*")([\s\S]*?)("\s*(?:,\s*"[A-Za-z_][A-Za-z0-9_-]*"\s*:|}))',
+        _fix,
+        s,
+    )
+
+
 def _try_json(text: Any) -> Any:
     """Пытается распарсить JSON (с ограждениями, хвостовыми запятыми, python-литералы)."""
     if not isinstance(text, str):
@@ -187,6 +201,12 @@ def _try_json(text: Any) -> Any:
         return _MISSING
     try:
         return json.loads(s)
+    except Exception:
+        pass
+    try:
+        repaired = _repair_unescaped_quotes(s)
+        if repaired != s:
+            return json.loads(repaired)
     except Exception:
         pass
     if s.startswith("```"):

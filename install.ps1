@@ -2,9 +2,14 @@ $ErrorActionPreference = "Stop"
 $dir = Join-Path $HOME ".deepseek-openai-api\app"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $raw = "https://raw.githubusercontent.com/ujujkm337/deepseek-openai-api/main"
+$t = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 
-Invoke-WebRequest -Uri "$raw/app.py" -OutFile (Join-Path $dir "app.py")
-Invoke-WebRequest -Uri "$raw/requirements.txt" -OutFile (Join-Path $dir "requirements.txt")
+Get-NetTCPConnection -LocalPort 3080 -ErrorAction SilentlyContinue | ForEach-Object {
+  Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
+}
+
+Invoke-WebRequest -Uri "$raw/app.py?t=$t" -OutFile (Join-Path $dir "app.py")
+Invoke-WebRequest -Uri "$raw/requirements.txt?t=$t" -OutFile (Join-Path $dir "requirements.txt")
 
 $venv = Join-Path $dir ".venv"
 if (-not (Test-Path $venv)) {

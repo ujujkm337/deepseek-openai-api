@@ -53,6 +53,42 @@ CHAT_URL_EFFECTIVE="${CHAT_URL:-${DEEPSEEK_URL:-$DEFAULT_CHAT_URL}}"
 echo ""
 echo "Выбран провайдер: $PROVIDER_LABEL ($CHAT_URL_EFFECTIVE), модель: $MODEL_NAME"
 
+# --- Выбор браузера: встроенный Chromium или обычный Chrome через CDP ---
+BROWSER_CHOICE_DEFAULT="1"
+if [ "${BROWSER_MODE:-}" = "cdp" ] || [ -n "${CDP_URL:-}" ]; then
+  BROWSER_CHOICE_DEFAULT="2"
+fi
+BROWSER_CHOICE="$BROWSER_CHOICE_DEFAULT"
+case "$(printf '%s' "${SKIP_BROWSER_CHOICE:-}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on)
+    ;;
+  *)
+    echo ""
+    echo "Выберите браузер:"
+    echo "  1) Встроенный Chromium — отдельное окно Playwright"
+    echo "  2) Мой обычный Chrome (CDP) — логин и проверки как в обычном браузере"
+    bchoice=""
+    read -rp "Введите 1 или 2 [$BROWSER_CHOICE_DEFAULT]: " bchoice < /dev/tty || bchoice=""
+    case "$(printf '%s' "$bchoice" | tr '[:upper:]' '[:lower:]')" in
+      2|cdp|chrome) BROWSER_CHOICE="2" ;;
+      1) BROWSER_CHOICE="1" ;;
+      *) BROWSER_CHOICE="$BROWSER_CHOICE_DEFAULT" ;;
+    esac
+    ;;
+esac
+if [ "$BROWSER_CHOICE" = "2" ]; then
+  export BROWSER_MODE="cdp"
+  if [ -z "${CDP_URL:-}" ]; then
+    export CDP_URL="http://127.0.0.1:9222"
+  fi
+  echo ""
+  echo "Режим браузера: обычный Chrome через CDP ($CDP_URL). Запусти Chrome с --remote-debugging-port=9222 и войди там при необходимости."
+else
+  unset BROWSER_MODE CDP_URL
+  echo ""
+  echo "Режим браузера: встроенный Chromium (Playwright)"
+fi
+
 DIR="$HOME/.deepseek-openai-api/app"
 mkdir -p "$DIR"
 REPO_RAW="https://raw.githubusercontent.com/ujujkm337/deepseek-openai-api/main"

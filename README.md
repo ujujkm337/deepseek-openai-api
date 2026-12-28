@@ -178,7 +178,10 @@ Available tools:
 `1) DeepSeek` или `2) Qwen` (пустой ввод — значение по умолчанию). Переменная
 `PROVIDER=deepseek|qwen` задаёт это значение по умолчанию, а `SKIP_PROVIDER_CHOICE=1` полностью
 пропускает меню. Для Qwen используются `https://chat.qwen.ai`, модель по умолчанию
-`qwen-web` и отдельный профиль браузера `browser_profile_qwen`.
+`qwen-web` и отдельный профиль браузера `browser_profile_qwen`. Затем инсталлятор спрашивает
+браузер: `1)` встроенный Chromium или `2)` обычный Chrome через CDP. Если Qwen показывает
+Access Verification, а тело проверки пустое/не отображается в окне Playwright выбери `2` —
+вход и проверка завершаются в обычном Chrome, а мост подключается к нему по CDP.
 
 | Переменная | По умолчанию | Описание |
 |---|---|---|
@@ -187,6 +190,7 @@ Available tools:
 | `API_KEY` | пусто | если задан — требуется `Authorization: Bearer <API_KEY>` |
 | `PROVIDER` | `deepseek` | веб-провайдер: `deepseek` (`chat.deepseek.com`) или `qwen` (`chat.qwen.ai`); также работает `AI_PROVIDER`; в инсталлере задаёт пункт по умолчанию |
 | `SKIP_PROVIDER_CHOICE` | пусто | `1` — не показывать меню выбора провайдера в `install.ps1` / `install.sh` |
+| `SKIP_BROWSER_CHOICE` | пусто | `1` — не показывать меню выбора браузера в `install.ps1` / `install.sh` |
 | `CHAT_URL` | зависит от `PROVIDER` | адрес веб-чата; переопределяет значение по умолчанию для провайдера |
 | `DEEPSEEK_URL` | пусто | устаревший алиас `CHAT_URL` (используется, если `CHAT_URL` не задан) |
 | `MODEL_NAME` | `deepseek-web` / `qwen-web` | имя модели по умолчанию в зависимости от `PROVIDER` |
@@ -230,7 +234,7 @@ BROWSER_MODE=cdp python app.py
 
 ```bash
 python -m py_compile app.py
-python test_api.py               # 68 тестов, unittest, без браузера и сети
+python test_api.py               # 69 тестов, unittest, без браузера и сети
 # либо, если установлен pytest:
 pytest test_api.py -q
 ```

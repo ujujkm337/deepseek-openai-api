@@ -655,6 +655,19 @@ class ProviderConfigTest(unittest.TestCase):
         self.assertFalse(state["clicked"])
         self.assertEqual(state["pressed"], ["Enter"])
 
+    def test_access_verification_detection(self):
+        self.assertIn("access verification", api._ACCESS_VERIFICATION_JS)
+
+        class _FakePage:
+            def __init__(self, value):
+                self._value = value
+
+            async def evaluate(self, _js):
+                return self._value
+
+        self.assertTrue(asyncio.run(api._access_verification_visible(_FakePage(True))))
+        self.assertFalse(asyncio.run(api._access_verification_visible(_FakePage(False))))
+
 
 # ---------------------------------------------------------------------------
 # 6. HTTP-интеграция (веб-чат замокан)

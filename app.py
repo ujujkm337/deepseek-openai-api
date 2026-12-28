@@ -1348,6 +1348,15 @@ _LOGIN_BUTTON_JS = r"""
 """
 
 
+_ACCESS_VERIFICATION_JS = r"""
+() => {
+  const text = ((document.body && document.body.innerText) || '').toLowerCase();
+  return text.includes('access verification') ||
+         text.includes('verify that you are a real person');
+}
+"""
+
+
 def _input_selectors() -> tuple[str, ...]:
     selectors: list[str] = []
     for selector in (INPUT_SELECTOR, "textarea"):
@@ -1374,6 +1383,14 @@ async def _login_button_visible(page) -> bool:
         return False
     try:
         return bool(await page.evaluate(_LOGIN_BUTTON_JS))
+    except Exception:
+        return False
+
+
+async def _access_verification_visible(page) -> bool:
+    """Видна ли проверка Access Verification (Qwen/антибот)."""
+    try:
+        return bool(await page.evaluate(_ACCESS_VERIFICATION_JS))
     except Exception:
         return False
 
@@ -1408,6 +1425,13 @@ async def _log_auth_state(page) -> bool:
                 break
         except Exception:
             continue
+    if await _access_verification_visible(page):
+        _log(
+            f"⚠️ {PROVIDER_LABEL} показывает Access Verification. Заверши проверку вручную в окне; "
+            "если тело проверки пустое/не отображается — перезапусти и выбери браузер "
+            "«2) Мой обычный Chrome (CDP)», там вход и проверка работают как в обычном браузере"
+        )
+        return False
     if authorized and await _login_button_visible(page):
         _log(
             f"⚠️ В окне {PROVIDER_LABEL} видна кнопка входа: сначала войди в аккаунт — "
@@ -1504,6 +1528,13 @@ async def _wait_for_input(page, timeout_ms: int = 20000) -> None:
     try:
         await page.wait_for_selector("textarea", timeout=timeout_ms)
     except Exception as exc:
+        if await _access_verification_visible(page):
+            raise DeepSeekUIError(
+                "Появилась проверка Access Verification. Заверши её вручную в окне браузера "
+                "(при необходимости войди в аккаунт) и повтори запрос. Если тело проверки "
+                "не отображается (пустой белый прямоугольник) — перезапусти и при выборе браузера "
+                "укажи «2) Мой обычный Chrome (CDP)»: там проверка и вход работают как в обычном браузере."
+            ) from exc
         raise DeepSeekUIError(
             f"На {CHAT_URL} не найдено поле ввода ({', '.join(_input_selectors())}). "
             f"Скорее всего, сессия истекла или нужна авторизация: войди в аккаунт {PROVIDER_LABEL} "

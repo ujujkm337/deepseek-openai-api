@@ -1360,8 +1360,14 @@ _READ_ANSWER_JS = r"""
   const BLOCK_TAGS = new Set(['DIV','P','LI','UL','OL','PRE','TR','TABLE','H1','H2','H3','H4','H5','H6',
                               'SECTION','ARTICLE','BLOCKQUOTE','HR']);
   let out = '';
+  let pendingListPrefix = '';
   const walk = (node) => {
-    if (node.nodeType === 3) { out += node.nodeValue || ''; return; }
+    if (node.nodeType === 3) {
+      const txt = node.nodeValue || '';
+      if (pendingListPrefix && txt.trim()) { out += pendingListPrefix; pendingListPrefix = ''; }
+      out += txt;
+      return;
+    }
     if (node.nodeType !== 1) return;
     const el = node;
     if (el.classList && (el.classList.contains('ds-think-content') ||
@@ -1372,9 +1378,29 @@ _READ_ANSWER_JS = r"""
     const tag = (el.tagName || '').toUpperCase();
     if (tag === 'BUTTON' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG') return;
     if (tag === 'BR') { out += '\n'; return; }
-    const isBlock = BLOCK_TAGS.has(tag);
+    const parentTag = ((el.parentElement && el.parentElement.tagName) || '').toUpperCase();
+    const isListItem = tag === 'LI' || className.includes('list-item');
+    let display = '';
+    try { display = getComputedStyle(el).display || ''; } catch (e) { display = ''; }
+    const isBlock = BLOCK_TAGS.has(tag) || isListItem ||
+      ['block', 'list-item', 'flex', 'grid'].includes(display) ||
+      className.includes('paragraph') || className.includes('heading');
+    if (isListItem) {
+      let marker = '- ';
+      if (tag === 'LI' && parentTag === 'OL') {
+        let idx = 1;
+        let sib = el.previousSibling;
+        while (sib) {
+          if (sib.nodeType === 1 && (sib.tagName || '').toUpperCase() === 'LI') idx++;
+          sib = sib.previousSibling;
+        }
+        marker = idx + '. ';
+      }
+      pendingListPrefix = marker;
+    }
     if (isBlock && out && !out.endsWith('\n')) out += '\n';
     for (const child of el.childNodes) walk(child);
+    if (isListItem) pendingListPrefix = '';
     if (isBlock && out && !out.endsWith('\n')) out += '\n';
   };
   walk(root);

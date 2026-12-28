@@ -234,7 +234,7 @@ BROWSER_MODE=cdp python app.py
 
 ```bash
 python -m py_compile app.py
-python test_api.py               # 69 тестов, unittest, без браузера и сети
+python test_api.py               # 70 тестов, unittest, без браузера и сети
 # либо, если установлен pytest:
 pytest test_api.py -q
 ```

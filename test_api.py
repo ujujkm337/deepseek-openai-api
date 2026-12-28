@@ -602,6 +602,7 @@ class ProviderConfigTest(unittest.TestCase):
         self.assertIn(".ds-markdown", api._READ_ANSWER_JS)
         self.assertIn(".chat-response-message", api._READ_ANSWER_JS)
         self.assertIn(".qwen-markdown", api._READ_ANSWER_JS)
+        self.assertIn("pickMarkdown", api._READ_ANSWER_JS)
         self.assertIn(".chat-response-message", api._COUNT_ANSWERS_JS)
         self.assertIn(".qwen-markdown", api._COUNT_ANSWERS_JS)
         self.assertIn("войти", api._LOGIN_BUTTON_JS)
@@ -809,6 +810,18 @@ class ChatCompletionsHttpTest(unittest.TestCase):
         response = self.client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "x"}]})
         self.assertEqual(response.status_code, 503)
         self.assertIn("Окно браузера закрыто", response.json()["error"]["message"])
+
+    def test_failed_send_resets_delta_state(self):
+        async def _broken(prompt: str, on_snapshot=None) -> str:  # noqa: ARG001
+            raise api.DeepSeekUIError("Окно браузера закрыто")
+
+        api._collect_via_live_page = _broken
+        response = self.client.post(
+            "/v1/chat/completions", json={"messages": [{"role": "user", "content": "привет"}]}
+        )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(api._PRIMED_COUNT, 0)
+        self.assertEqual(api._PRIMED_URL, "")
 
     def test_not_ready_returns_503(self):
         async def _not_ready() -> None:

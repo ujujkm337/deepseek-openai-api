@@ -123,6 +123,7 @@ _CONTEXT = None
 _PAGE = None
 _REQUEST_COUNT = 0
 _PRIMED_COUNT = 0        # сколько сообщений уже отправлено в текущий живой чат
+_PRIMED_URL = ""         # URL чата после успешной отправки (для сброса дельты при смене чата)
 
 
 class DeepSeekUIError(RuntimeError):
@@ -1196,9 +1197,22 @@ def messages_to_prompt(messages: Any, tools: Any = None, tool_choice: Any = "aut
 # Дельта-отправка: не дублируем историю и схемы инструментов на каждом шаге
 # ---------------------------------------------------------------------------
 def _reset_conversation() -> None:
-    """Сбрасывает состояние «прогретого» чата (новый чат / перезапуск окна)."""
-    global _PRIMED_COUNT
+    """Сбрасывает состояние «прогретого» чата (новый чат / перезапуск окна / ошибка отправки)."""
+    global _PRIMED_COUNT, _PRIMED_URL
     _PRIMED_COUNT = 0
+    _PRIMED_URL = ""
+
+
+def _sync_primed_with_page() -> None:
+    """Сбрасывает дельту, если живой чат сменил URL (ручной переход в новый чат, логин-редирект и т.п.)."""
+    if not _PRIMED_COUNT or not _PRIMED_URL or _PAGE is None:
+        return
+    try:
+        current_url = _PAGE.url
+    except Exception:
+        return
+    if current_url and current_url != _PRIMED_URL:
+        _reset_conversation()
 
 
 def _new_messages_for_window(messages: list, primed: int) -> list:
@@ -1289,7 +1303,15 @@ _READ_ANSWER_JS = r"""
   const collectRoots = () => {
     if (provider === 'qwen') {
       const responses = Array.from(document.querySelectorAll('.chat-response-message'));
-      if (responses.length) return responses.map((r) => r.querySelector('.qwen-markdown') || r);
+      const pickMarkdown = (root) => {
+        const all = Array.from(root.querySelectorAll('.qwen-markdown'));
+        if (!all.length) return root;
+        const visible = all.filter(
+          (el) => !el.closest('[class*="thinking"], [class*="reasoning"], [class*="think"]')
+        );
+        return visible.length ? visible[visible.length - 1] : all[all.length - 1];
+      };
+      if (responses.length) return responses.map(pickMarkdown);
       return Array.from(document.querySelectorAll('.qwen-markdown'));
     }
     const dsBlocks = Array.from(document.querySelectorAll('.ds-markdown'));
@@ -1555,8 +1577,9 @@ async def _collect_via_live_page(
     """Отправляет промпт в открытое окно веб-чата и возвращает сырой текст ответа.
 
     on_snapshot вызывается на каждый новый снапшот текста ответа (без блока размышлений).
-    Пока функция работает, запросы других клиентов ждут на _LOCK.
+    Пока функция работает, запросы следующих клиентов ждут на _LOCK.
     """
+    global _PRIMED_URL
     async with _LOCK:
         page = await _ensure_page()
         await _wait_for_input(page)
@@ -1620,6 +1643,10 @@ async def _collect_via_live_page(
                 raise DeepSeekUIError(
                     f"{PROVIDER_LABEL} не начал отвечать. Проверь окно Chromium (авторизация, лимиты, ошибка на странице)."
                 )
+        try:
+            _PRIMED_URL = page.url
+        except Exception:
+            pass
         _log(f"✔ Ответ {PROVIDER_LABEL} получен: {len(last_text)} симв.")
         return last_text
 
@@ -1701,8 +1728,10 @@ async def _sse_completion(
             raw = await _collect_via_live_page(prompt, on_snapshot=on_snapshot)
             queue.put_nowait(("done", raw))
         except DeepSeekUIError as exc:
+            _reset_conversation()
             queue.put_nowait(("error", str(exc)))
         except Exception as exc:  # pragma: no cover
+            _reset_conversation()
             queue.put_nowait(("error", f"Ошибка {PROVIDER_LABEL}/Playwright: {exc}"))
 
     task = asyncio.create_task(runner())
@@ -1862,6 +1891,7 @@ async def chat_completions(request: Request):
             {"error": {"message": f"Playwright error: {exc}", "type": "deepseek_unavailable"}}, status_code=503
         )
 
+    _sync_primed_with_page()
     primed_before = _PRIMED_COUNT
     prompt, is_full_prime = _prepare_window_prompt(messages, tools, tool_choice)
     if not prompt.strip():
@@ -1899,9 +1929,11 @@ async def chat_completions(request: Request):
     try:
         raw = await _collect_via_live_page(prompt)
     except DeepSeekUIError as exc:
+        _reset_conversation()
         _log(f"✖ {exc}")
         return JSONResponse({"error": {"message": str(exc), "type": "deepseek_unavailable"}}, status_code=503)
     except Exception as exc:
+        _reset_conversation()
         _log(f"✖ Playwright error: {exc}")
         return JSONResponse({"error": {"message": f"Playwright error: {exc}", "type": "server_error"}}, status_code=502)
 

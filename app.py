@@ -963,12 +963,21 @@ async def _ensure_page():
             pass
     _log(f"Открываю Chromium (headless={HEADLESS}), профиль: {PROFILE_DIR}")
     try:
-        _CONTEXT = await _PLAYWRIGHT.chromium.launch_persistent_context(
-            user_data_dir=PROFILE_DIR,
-            headless=HEADLESS,
-            viewport={"width": 1280, "height": 860},
-            args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
-        )
+        try:
+            _CONTEXT = await _PLAYWRIGHT.chromium.launch_persistent_context(
+                user_data_dir=PROFILE_DIR,
+                channel="chrome",
+                headless=HEADLESS,
+                viewport={"width": 1280, "height": 860},
+                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+            )
+        except Exception:
+            _CONTEXT = await _PLAYWRIGHT.chromium.launch_persistent_context(
+                user_data_dir=PROFILE_DIR,
+                headless=HEADLESS,
+                viewport={"width": 1280, "height": 860},
+                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+            )
     except Exception as exc:
         raise DeepSeekUIError(
             "Не удалось открыть Chromium. Закрой все окна прошлого запуска "

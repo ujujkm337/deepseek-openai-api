@@ -1,7 +1,7 @@
-"""DeepSeek Local OpenAI API (v2) — локальный OpenAI-совместимый шлюз к chat.deepseek.com.
+"""Local OpenAI API (v2) — локальный OpenAI-совместимый шлюз к веб-чату DeepSeek/Qwen.
 
-Работа идёт через обычный DOM веб-интерфейса DeepSeek в видимом окне Chromium
-(Playwright, persistent profile). Никаких API-ключей DeepSeek, api.deepseek.com
+Работа идёт через обычный DOM веб-интерфейса выбранного провайдера (PROVIDER=deepseek|qwen) в видимом окне Chromium
+(Playwright, persistent profile). Никаких API-ключей провайдера, официальных API
 и обхода капч/WAF — только то, что видно на странице.
 
 Возможности:
@@ -9,7 +9,7 @@
   * OpenAI Tool Calling: tools, tool_choice, tool_calls, role="tool"
   * устойчивый парсер вызовов инструментов: <<<TOOL_CALL>>>, DSML (полноширинный
     и с пробелами), <ds_tool_call>, <tool_call>, <function_call>, XML-теги
-  * настоящий SSE-стриминг текста по мере появления в .ds-markdown
+  * настоящий SSE-стриминг текста по мере появления в DOM чата (.ds-markdown / .qwen-markdown)
     (без утечки служебных тегов в поток)
   * очередь запросов (asyncio.Lock) — параллельные вызовы не смешиваются в одном окне
 """
@@ -31,17 +31,56 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 VERSION = "2.0.0"
 
+
+def _provider_config(provider: str | None) -> dict[str, Any]:
+    """Возвращает настройки веб-провайдера (DeepSeek или Qwen) по его id."""
+    p = str(provider or "deepseek").strip().lower()
+    if p == "qwen":
+        return {
+            "name": "qwen",
+            "label": "Qwen",
+            "url": "https://chat.qwen.ai",
+            "model": "qwen-web",
+            "model_aliases": ("qwen-web", "qwen-chat", "qwen-coder", "qwen-plus", "qwen-max"),
+            "input_selector": "textarea.message-input-textarea",
+            "answer_count_selector": ".chat-response-message",
+            "profile_dir_name": "browser_profile_qwen",
+        }
+    return {
+        "name": "deepseek",
+        "label": "DeepSeek",
+        "url": "https://chat.deepseek.com",
+        "model": "deepseek-web",
+        "model_aliases": ("deepseek-web", "deepseek-chat", "deepseek-reasoner", "deepseek-coder"),
+        "input_selector": "textarea",
+        "answer_count_selector": ".ds-markdown",
+        "profile_dir_name": "browser_profile",
+    }
+
+
 # ---------------------------------------------------------------------------
 # Конфигурация
 # ---------------------------------------------------------------------------
 PORT = int(os.environ.get("PORT", "3080"))
 HOST = os.environ.get("HOST", "127.0.0.1")
 API_KEY = os.environ.get("API_KEY", "").strip()
-DEEPSEEK_URL = os.environ.get("DEEPSEEK_URL", "https://chat.deepseek.com").strip()
-DEFAULT_MODEL = os.environ.get("MODEL_NAME", "deepseek-web").strip() or "deepseek-web"
+_PROVIDER_RAW = os.environ.get("PROVIDER", os.environ.get("AI_PROVIDER", "deepseek"))
+_PROVIDER_CFG = _provider_config(_PROVIDER_RAW)
+PROVIDER = str(_PROVIDER_CFG["name"])
+PROVIDER_LABEL = str(_PROVIDER_CFG["label"])
+CHAT_URL = (
+    os.environ.get("CHAT_URL") or os.environ.get("DEEPSEEK_URL") or str(_PROVIDER_CFG["url"])
+).strip()
+DEEPSEEK_URL = CHAT_URL  # обратная совместимость со старым именем переменной
+DEFAULT_MODEL = os.environ.get("MODEL_NAME", str(_PROVIDER_CFG["model"])).strip() or str(
+    _PROVIDER_CFG["model"]
+)
 HEADLESS = os.environ.get("HEADLESS", "0").strip().lower() in ("1", "true", "yes", "on")
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(os.path.expanduser("~"), ".deepseek-openai-api"))
-PROFILE_DIR = os.path.join(DATA_DIR, "browser_profile")
+PROFILE_DIR = (
+    os.environ.get("PROFILE_DIR", os.path.join(DATA_DIR, str(_PROVIDER_CFG["profile_dir_name"]))).strip()
+    or os.path.join(DATA_DIR, str(_PROVIDER_CFG["profile_dir_name"]))
+)
 os.makedirs(PROFILE_DIR, exist_ok=True)
 
 REQUEST_TIMEOUT = float(os.environ.get("REQUEST_TIMEOUT", "240"))       # максимум на один ответ
@@ -50,7 +89,9 @@ STABLE_SECONDS = float(os.environ.get("STABLE_SECONDS", "3.0"))          # ск�
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "0.3"))
 MAX_PROMPT_CHARS = int(os.environ.get("MAX_PROMPT_CHARS", "24000"))
 
-MODEL_ALIASES = ("deepseek-web", "deepseek-chat", "deepseek-reasoner", "deepseek-coder")
+MODEL_ALIASES = tuple(_PROVIDER_CFG["model_aliases"])
+INPUT_SELECTOR = str(_PROVIDER_CFG["input_selector"])
+ANSWER_COUNT_SELECTOR = str(_PROVIDER_CFG["answer_count_selector"])
 
 # Дельта-отправка: на первом сообщении (или после /new-chat) шлём весь контекст
 # (инструкция инструментов + система + история), на следующих шагах — только новые
@@ -1234,8 +1275,21 @@ def _log_tool_results(messages: Any, since: int = 0) -> int:
 # Браузер (Playwright) и работа с DOM chat.deepseek.com
 # ---------------------------------------------------------------------------
 _READ_ANSWER_JS = r"""
-(count) => {
-  const blocks = document.querySelectorAll('.ds-markdown');
+(arg) => {
+  const opts = (arg && typeof arg === 'object') ? arg : {count: arg || 0};
+  const count = Number(opts.count || 0);
+  const provider = String(opts.provider || 'deepseek').toLowerCase();
+  const collectRoots = () => {
+    if (provider === 'qwen') {
+      const responses = Array.from(document.querySelectorAll('.chat-response-message'));
+      if (responses.length) return responses.map((r) => r.querySelector('.qwen-markdown') || r);
+      return Array.from(document.querySelectorAll('.qwen-markdown'));
+    }
+    const dsBlocks = Array.from(document.querySelectorAll('.ds-markdown'));
+    if (dsBlocks.length) return dsBlocks;
+    return Array.from(document.querySelectorAll('.qwen-markdown'));
+  };
+  const blocks = collectRoots();
   if (!blocks.length) return '';
   if (count > 0 && blocks.length <= count) return '';
   const root = blocks[blocks.length - 1];
@@ -1249,7 +1303,10 @@ _READ_ANSWER_JS = r"""
     if (el.classList && (el.classList.contains('ds-think-content') ||
                          el.classList.contains('ds-markdown-thinking'))) return;
     if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return;
+    const className = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+    if (className.includes('think') || className.includes('reasoning')) return;
     const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'BUTTON' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG') return;
     if (tag === 'BR') { out += '\n'; return; }
     const isBlock = BLOCK_TAGS.has(tag);
     if (isBlock && out && !out.endsWith('\n')) out += '\n';
@@ -1262,15 +1319,52 @@ _READ_ANSWER_JS = r"""
 """
 
 
+_COUNT_ANSWERS_JS = r"""
+(opts) => {
+  const provider = String((opts && opts.provider) || 'deepseek').toLowerCase();
+  if (provider === 'qwen') {
+    const responses = document.querySelectorAll('.chat-response-message').length;
+    return responses || document.querySelectorAll('.qwen-markdown').length;
+  }
+  return document.querySelectorAll('.ds-markdown').length ||
+         document.querySelectorAll('.qwen-markdown').length;
+}
+"""
+
+
+def _input_selectors() -> tuple[str, ...]:
+    selectors: list[str] = []
+    for selector in (INPUT_SELECTOR, "textarea"):
+        if selector and selector not in selectors:
+            selectors.append(selector)
+    return tuple(selectors)
+
+
+async def _fill_input(page, prompt: str) -> None:
+    last_exc: Exception | None = None
+    for selector in _input_selectors():
+        try:
+            await page.fill(selector, prompt)
+            return
+        except Exception as exc:  # пробуем следующий селектор (например, общий textarea)
+            last_exc = exc
+    if last_exc is not None:
+        raise last_exc
+
+
 async def _log_auth_state(page) -> bool:
-    try:
-        authorized = await page.locator("textarea").count() > 0
-    except Exception:
-        authorized = False
+    authorized = False
+    for selector in _input_selectors():
+        try:
+            if await page.locator(selector).count() > 0:
+                authorized = True
+                break
+        except Exception:
+            continue
     if authorized:
-        _log("✅ Аккаунт DeepSeek авторизован — можно отправлять запросы")
+        _log(f"✅ Поле ввода {PROVIDER_LABEL} найдено — можно отправлять запросы")
     else:
-        _log("ℹ️ Поле ввода не найдено: войди в аккаунт DeepSeek в открывшемся окне Chromium")
+        _log(f"ℹ️ Поле ввода не найдено: войди в аккаунт {PROVIDER_LABEL} в открывшемся окне Chromium")
     return authorized
 
 
@@ -1339,26 +1433,33 @@ async def _ensure_page():
         _PAGE = _CONTEXT.pages[0] if _CONTEXT.pages else await _CONTEXT.new_page()
 
     try:
-        await _PAGE.goto(DEEPSEEK_URL, wait_until="domcontentloaded", timeout=60000)
+        await _PAGE.goto(CHAT_URL, wait_until="domcontentloaded", timeout=60000)
     except Exception as exc:
-        raise DeepSeekUIError(f"Не удалось открыть {DEEPSEEK_URL}: {exc}") from exc
+        raise DeepSeekUIError(f"Не удалось открыть {CHAT_URL}: {exc}") from exc
     await asyncio.sleep(1.5)
     await _log_auth_state(_PAGE)
     return _PAGE
 
 
 async def _wait_for_input(page, timeout_ms: int = 20000) -> None:
+    for selector in _input_selectors():
+        try:
+            if await page.locator(selector).count() > 0:
+                return
+        except Exception:
+            continue
     try:
         await page.wait_for_selector("textarea", timeout=timeout_ms)
     except Exception as exc:
         raise DeepSeekUIError(
-            "На chat.deepseek.com не найдено поле ввода (textarea). Скорее всего, сессия истекла: "
-            "войди в аккаунт DeepSeek в окне Chromium и повтори запрос."
+            f"На {CHAT_URL} не найдено поле ввода ({', '.join(_input_selectors())}). "
+            f"Скорее всего, сессия истекла или нужна авторизация: войди в аккаунт {PROVIDER_LABEL} "
+            "в окне Chromium и повтори запрос."
         ) from exc
 
 
 async def _ensure_ready() -> None:
-    """Проверяет, что окно DeepSeek открыто и готово принимать текст."""
+    """Проверяет, что окно веб-чата открыто и готово принимать текст."""
     async with _LOCK:
         page = await _ensure_page()
         await _wait_for_input(page)
@@ -1367,7 +1468,7 @@ async def _ensure_ready() -> None:
 async def _collect_via_live_page(
     prompt: str, on_snapshot: Optional[Callable[[str], None]] = None
 ) -> str:
-    """Отправляет промпт в открытое окно DeepSeek и возвращает сырой текст ответа.
+    """Отправляет промпт в открытое окно веб-чата и возвращает сырой текст ответа.
 
     on_snapshot вызывается на каждый новый снапшот текста ответа (без блока размышлений).
     Пока функция работает, запросы других клиентов ждут на _LOCK.
@@ -1376,14 +1477,14 @@ async def _collect_via_live_page(
         page = await _ensure_page()
         await _wait_for_input(page)
         try:
-            prev_count = await page.locator(".ds-markdown").count()
+            prev_count = int(await page.evaluate(_COUNT_ANSWERS_JS, {"provider": PROVIDER}) or 0)
         except Exception as exc:
-            raise DeepSeekUIError(f"Не удалось прочитать DOM DeepSeek: {exc}") from exc
+            raise DeepSeekUIError(f"Не удалось прочитать DOM {PROVIDER_LABEL}: {exc}") from exc
         try:
-            await page.fill("textarea", prompt)
+            await _fill_input(page, prompt)
             await page.keyboard.press("Enter")
         except Exception as exc:
-            raise DeepSeekUIError(f"Не удалось отправить сообщение в DeepSeek: {exc}") from exc
+            raise DeepSeekUIError(f"Не удалось отправить сообщение в {PROVIDER_LABEL}: {exc}") from exc
 
         started = time.time()
         last_text = ""
@@ -1391,16 +1492,18 @@ async def _collect_via_live_page(
         while True:
             if page.is_closed():
                 raise DeepSeekUIError(
-                    "Окно браузера закрыто. Перезапусти app.py, войди в аккаунт DeepSeek и повтори запрос."
+                    f"Окно браузера закрыто. Перезапусти app.py, войди в аккаунт {PROVIDER_LABEL} и повтори запрос."
                 )
             now = time.time()
             if now - started > REQUEST_TIMEOUT:
                 raise DeepSeekUIError(
-                    f"Таймаут ожидания ответа DeepSeek ({REQUEST_TIMEOUT:.0f} c). Попробуй ещё раз или сократи промпт."
+                    f"Таймаут ожидания ответа {PROVIDER_LABEL} ({REQUEST_TIMEOUT:.0f} c). Попробуй ещё раз или сократи промпт."
                 )
             await asyncio.sleep(POLL_INTERVAL)
             try:
-                raw = await page.evaluate(_READ_ANSWER_JS, prev_count)
+                raw = await page.evaluate(
+                    _READ_ANSWER_JS, {"count": prev_count, "provider": PROVIDER}
+                )
             except Exception as exc:
                 if page.is_closed():
                     raise DeepSeekUIError(
@@ -1423,9 +1526,9 @@ async def _collect_via_live_page(
                 break
             if not last_text and (time.time() - last_change) >= FIRST_TOKEN_TIMEOUT:
                 raise DeepSeekUIError(
-                    "DeepSeek не начал отвечать. Проверь окно Chromium (авторизация, лимиты, ошибка на странице)."
+                    f"{PROVIDER_LABEL} не начал отвечать. Проверь окно Chromium (авторизация, лимиты, ошибка на странице)."
                 )
-        _log(f"✔ Ответ DeepSeek получен: {len(last_text)} симв.")
+        _log(f"✔ Ответ {PROVIDER_LABEL} получен: {len(last_text)} симв.")
         return last_text
 
 
@@ -1434,16 +1537,16 @@ async def _collect_via_live_page(
 # ---------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    _log(f"DeepSeek Local OpenAI API v{VERSION} запускается...")
+    _log(f"{PROVIDER_LABEL} Local OpenAI API v{VERSION} запускается...")
     try:
         async with _LOCK:
             await _ensure_page()
     except Exception as exc:
-        _log(f"⚠️ Не удалось сразу открыть окно DeepSeek: {exc}")
+        _log(f"⚠️ Не удалось сразу открыть окно {PROVIDER_LABEL}: {exc}")
     yield
 
 
-app = FastAPI(title="DeepSeek Local OpenAI API", version=VERSION, lifespan=lifespan)
+app = FastAPI(title=f"{PROVIDER_LABEL} Local OpenAI API", version=VERSION, lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -1508,7 +1611,7 @@ async def _sse_completion(
         except DeepSeekUIError as exc:
             queue.put_nowait(("error", str(exc)))
         except Exception as exc:  # pragma: no cover
-            queue.put_nowait(("error", f"Ошибка DeepSeek/Playwright: {exc}"))
+            queue.put_nowait(("error", f"Ошибка {PROVIDER_LABEL}/Playwright: {exc}"))
 
     task = asyncio.create_task(runner())
     yield _sse(_chunk(cid, created, model, {"role": "assistant", "content": ""}))
@@ -1601,6 +1704,8 @@ async def health():
     return {
         "ok": True,
         "version": VERSION,
+        "provider": PROVIDER,
+        "chat_url": CHAT_URL,
         "model": DEFAULT_MODEL,
         "browser_open": browser_open,
         "busy": _LOCK.locked(),
@@ -1682,7 +1787,7 @@ async def chat_completions(request: Request):
     if len(prompt) > MAX_PROMPT_CHARS:
         _log(
             f"⚠️ Промпт длинный ({len(prompt)} симв. > {MAX_PROMPT_CHARS}): "
-            "DeepSeek Web может обрезать контекст."
+            "{PROVIDER_LABEL} Web может обрезать контекст."
         )
 
     cid = f"chatcmpl-{int(time.time() * 1000)}"
@@ -1733,7 +1838,7 @@ async def new_chat():
     async with _LOCK:
         try:
             page = await _ensure_page()
-            await page.goto(DEEPSEEK_URL, wait_until="domcontentloaded", timeout=60000)
+            await page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=60000)
             await asyncio.sleep(1.0)
             await _log_auth_state(page)
         except DeepSeekUIError as exc:
@@ -1748,8 +1853,9 @@ async def new_chat():
 @app.get("/", response_class=HTMLResponse)
 async def index():
     base_url = f"http://{HOST}:{PORT}/v1"
+    aliases_html = ", ".join(f"<code>{html.escape(name)}</code>" for name in MODEL_ALIASES)
     return f"""<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><title>DeepSeek Local API</title>
+<html lang="ru"><head><meta charset="utf-8"><title>{PROVIDER_LABEL} Local API</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 body{{margin:0;padding:28px;background:#0f1117;color:#e6eaf2;font-family:system-ui,-apple-system,sans-serif;line-height:1.55}}
@@ -1759,11 +1865,11 @@ pre{{background:#171a23;padding:12px 14px;border-radius:8px;overflow:auto}}
 button{{background:#4f8cff;color:#fff;border:0;border-radius:8px;padding:9px 16px;cursor:pointer;font-weight:600}}
 .badge{{display:inline-block;background:#1c2432;border:1px solid #2a3446;border-radius:999px;padding:2px 10px;font-size:12px;margin-right:6px}}
 </style></head><body><div class="card">
-<h2>DeepSeek Local OpenAI API v{VERSION}</h2>
+<h2>{PROVIDER_LABEL} Local OpenAI API v{VERSION}</h2>
 <p><span class="badge">tool calling</span><span class="badge">SSE streaming</span><span class="badge">очередь запросов</span></p>
-<p>Войди в аккаунт в открывшемся окне Chromium с <b>chat.deepseek.com</b> — сессия сохранится между запусками.</p>
+<p>Войди в аккаунт в открывшемся окне Chromium с <b>{CHAT_URL}</b> — сессия сохранится между запусками.</p>
 <p>Base URL: <code>{base_url}</code><br>
-Model: <code>{DEFAULT_MODEL}</code> (алиасы: <code>deepseek-chat</code>, <code>deepseek-reasoner</code>, <code>deepseek-coder</code>)<br>
+Model: <code>{DEFAULT_MODEL}</code> (алиасы: {aliases_html})<br>
 API Key: <code>любой</code> (или значение <code>API_KEY</code>, если он задан)</p>
 <p>Эндпоинты: <code>GET /health</code>, <code>GET /v1/models</code>, <code>POST /v1/chat/completions</code>,
 <code>POST /new-chat</code></p>
@@ -1780,10 +1886,10 @@ if __name__ == "__main__":
 
     url = f"http://{HOST}:{PORT}"
     print("=" * 60)
-    print(f"  DeepSeek Local OpenAI API v{VERSION}")
+    print(f"  {PROVIDER_LABEL} Local OpenAI API v{VERSION}")
     print("=" * 60)
-    print("1. Сейчас откроется окно браузера с chat.deepseek.com.")
-    print("2. Войди в свой аккаунт DeepSeek (один раз — сессия сохранится).")
+    print(f"1. Сейчас откроется окно браузера с {CHAT_URL}.")
+    print(f"2. Войди в свой аккаунт {PROVIDER_LABEL} (один раз — сессия сохранится).")
     print("3. НЕ закрывай это окно и консоль (можно просто свернуть).")
     print("")
     print("Данные для подключения в Kilo Code / OpenCode / Cline / Cursor / Aider:")

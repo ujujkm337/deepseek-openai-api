@@ -174,15 +174,25 @@ Available tools:
 
 ## Переменные окружения
 
+При запуске через `install.ps1` / `install.sh` инсталлятор сначала спрашивает провайдера:
+`1) DeepSeek` или `2) Qwen` (пустой ввод — значение по умолчанию). Переменная
+`PROVIDER=deepseek|qwen` задаёт это значение по умолчанию, а `SKIP_PROVIDER_CHOICE=1` полностью
+пропускает меню. Для Qwen используются `https://chat.qwen.ai`, модель по умолчанию
+`qwen-web` и отдельный профиль браузера `browser_profile_qwen`.
+
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `PORT` | `3080` | порт сервера |
 | `HOST` | `127.0.0.1` | адрес прослушивания |
 | `API_KEY` | пусто | если задан — требуется `Authorization: Bearer <API_KEY>` |
-| `DEEPSEEK_URL` | `https://chat.deepseek.com` | адрес веб-чата |
-| `MODEL_NAME` | `deepseek-web` | имя модели по умолчанию |
+| `PROVIDER` | `deepseek` | веб-провайдер: `deepseek` (`chat.deepseek.com`) или `qwen` (`chat.qwen.ai`); также работает `AI_PROVIDER`; в инсталлере задаёт пункт по умолчанию |
+| `SKIP_PROVIDER_CHOICE` | пусто | `1` — не показывать меню выбора провайдера в `install.ps1` / `install.sh` |
+| `CHAT_URL` | зависит от `PROVIDER` | адрес веб-чата; переопределяет значение по умолчанию для провайдера |
+| `DEEPSEEK_URL` | пусто | устаревший алиас `CHAT_URL` (используется, если `CHAT_URL` не задан) |
+| `MODEL_NAME` | `deepseek-web` / `qwen-web` | имя модели по умолчанию в зависимости от `PROVIDER` |
 | `HEADLESS` | `0` | `1` — запускать Chromium без окна (вход тогда нужно выполнить заранее) |
 | `DATA_DIR` | `~/.deepseek-openai-api` | каталог профиля браузера |
+| `PROFILE_DIR` | `DATA_DIR/browser_profile` или `.../browser_profile_qwen` | явный каталог профиля Chromium (для Qwen по умолчанию отдельный) |
 | `REQUEST_TIMEOUT` | `240` | максимум секунд на один ответ |
 | `FIRST_TOKEN_TIMEOUT` | `90` | сколько ждём первый текст ответа |
 | `STABLE_SECONDS` | `3.0` | сколько текст должен не меняться, чтобы считать ответ готовым |
@@ -220,17 +230,18 @@ BROWSER_MODE=cdp python app.py
 
 ```bash
 python -m py_compile app.py
-python test_api.py               # 63 теста, unittest, без браузера и сети
+python test_api.py               # 66 тестов, unittest, без браузера и сети
 # либо, если установлен pytest:
 pytest test_api.py -q
 ```
 
-`test_api.py` подменяет `_collect_via_live_page` mock-ответами DeepSeek и проверяет:
+`test_api.py` подменяет `_collect_via_live_page` mock-ответами веб-чата и проверяет:
 
 * DSML с пробелами (`< | | DSML | | calls>`) и полноширинный DSML, несколько `invoke`,
   `string="false"`, HTML-сущности;
 * JSON-форматы `<<<TOOL_CALL>>>`, `<ds_tool_call>`, `<tool_call>`, `<function_call>` и XML-теги;
 * `messages_to_prompt` с `tools`, `tool_choice` и `role: "tool"`;
+* конфиг провайдеров DeepSeek/Qwen (URL, модель, селекторы DOM);
 * дельта-отправка: первый шаг — полный контекст, следующие — только новые сообщения,
   сброс состояния после `/new-chat`;
 * неэкранированные кавычки и многострочный код внутри JSON `<<<TOOL_CALL>>>`;

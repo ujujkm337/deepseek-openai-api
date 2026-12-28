@@ -571,7 +571,41 @@ class DeltaSendTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 5. HTTP-интеграция (DeepSeek замокан)
+# 5. Выбор провайдера: DeepSeek или Qwen
+# ---------------------------------------------------------------------------
+class ProviderConfigTest(unittest.TestCase):
+    def test_qwen_provider_config(self):
+        cfg = api._provider_config("Qwen")
+        self.assertEqual(cfg["name"], "qwen")
+        self.assertEqual(cfg["label"], "Qwen")
+        self.assertEqual(cfg["url"], "https://chat.qwen.ai")
+        self.assertEqual(cfg["model"], "qwen-web")
+        self.assertIn("qwen-web", cfg["model_aliases"])
+        self.assertEqual(cfg["input_selector"], "textarea.message-input-textarea")
+        self.assertEqual(cfg["answer_count_selector"], ".chat-response-message")
+        self.assertEqual(cfg["profile_dir_name"], "browser_profile_qwen")
+
+    def test_deepseek_provider_config_and_unknown_fallback(self):
+        cfg = api._provider_config("deepseek")
+        self.assertEqual(cfg["name"], "deepseek")
+        self.assertEqual(cfg["label"], "DeepSeek")
+        self.assertEqual(cfg["url"], "https://chat.deepseek.com")
+        self.assertEqual(cfg["model"], "deepseek-web")
+        self.assertEqual(cfg["input_selector"], "textarea")
+        self.assertEqual(cfg["answer_count_selector"], ".ds-markdown")
+        self.assertEqual(api._provider_config("unknown")["name"], "deepseek")
+        self.assertEqual(api._provider_config(None)["name"], "deepseek")
+
+    def test_answer_js_supports_both_providers(self):
+        self.assertIn(".ds-markdown", api._READ_ANSWER_JS)
+        self.assertIn(".chat-response-message", api._READ_ANSWER_JS)
+        self.assertIn(".qwen-markdown", api._READ_ANSWER_JS)
+        self.assertIn(".chat-response-message", api._COUNT_ANSWERS_JS)
+        self.assertIn(".qwen-markdown", api._COUNT_ANSWERS_JS)
+
+
+# ---------------------------------------------------------------------------
+# 6. HTTP-интеграция (веб-чат замокан)
 # ---------------------------------------------------------------------------
 class _FakeLocator:
     def __init__(self, count: int) -> None:
@@ -887,13 +921,16 @@ class ChatCompletionsHttpTest(unittest.TestCase):
         payload = self.client.get("/health").json()
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["version"], api.VERSION)
+        self.assertIn(payload["provider"], ("deepseek", "qwen"))
+        self.assertTrue(payload["chat_url"])
         self.assertTrue(payload["tool_calling"])
         self.assertTrue(payload["streaming"])
 
     def test_models(self):
         payload = self.client.get("/v1/models").json()
         ids = [item["id"] for item in payload["data"]]
-        self.assertIn("deepseek-web", ids)
+        self.assertIn(api.DEFAULT_MODEL, ids)
+        self.assertIn(api.PROVIDER, ("deepseek", "qwen"))
 
     def test_auth_is_enforced_when_api_key_set(self):
         api.API_KEY = "secret"

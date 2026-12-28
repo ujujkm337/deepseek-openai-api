@@ -671,7 +671,56 @@ class ProviderConfigTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 6. HTTP-интеграция (веб-чат замокан)
+# 6. Управление мышью (computer_use.py)
+# ---------------------------------------------------------------------------
+class ComputerUseTest(unittest.TestCase):
+    def _prompt_with_computer_use(self, enabled: bool) -> str:
+        original = api.COMPUTER_USE
+        api.COMPUTER_USE = enabled
+        try:
+            return api.messages_to_prompt(
+                [{"role": "user", "content": "покликай мышкой"}],
+                tools=[{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}],
+            )
+        finally:
+            api.COMPUTER_USE = original
+
+    def test_prompt_includes_computer_use_when_enabled(self):
+        prompt = self._prompt_with_computer_use(True)
+        self.assertIn("[COMPUTER USE]", prompt)
+        self.assertIn("computer_use.py", prompt)
+        self.assertIn("COMPUTER_USE_ALLOW", prompt)
+
+    def test_prompt_omits_computer_use_when_disabled(self):
+        prompt = self._prompt_with_computer_use(False)
+        self.assertNotIn("[COMPUTER USE]", prompt)
+
+    def test_helper_refuses_mutating_action_without_allow(self):
+        import computer_use
+        from contextlib import redirect_stderr
+
+        original = os.environ.pop("COMPUTER_USE_ALLOW", None)
+        buf = io.StringIO()
+        try:
+            with redirect_stderr(buf):
+                code = computer_use.main(["move", "10", "10"])
+        finally:
+            if original is not None:
+                os.environ["COMPUTER_USE_ALLOW"] = original
+        self.assertEqual(code, 2)
+        self.assertIn("COMPUTER_USE_ALLOW", buf.getvalue())
+
+    def test_helper_parser_click(self):
+        import computer_use
+
+        args = computer_use.build_parser().parse_args(
+            ["click", "1", "2", "--clicks", "2", "--button", "right"]
+        )
+        self.assertEqual((args.action, args.x, args.y, args.clicks, args.button), ("click", 1, 2, 2, "right"))
+
+
+# ---------------------------------------------------------------------------
+# 7. HTTP-интеграция (веб-чат замокан)
 # ---------------------------------------------------------------------------
 class _FakeLocator:
     def __init__(self, count: int) -> None:

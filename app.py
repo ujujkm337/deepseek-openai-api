@@ -108,6 +108,9 @@ DELTA_SEND = os.environ.get("DELTA_SEND", "1").strip().lower() not in ("0", "fal
 # На дельта-шагах — короткое напоминание о формате вызова инструментов (без 27 схем),
 # чтобы цикл агента не «забывал» формат. Отключи (0), если нужны строго только новые сообщения.
 DELTA_TOOLS_REMINDER = os.environ.get("DELTA_TOOLS_REMINDER", "1").strip().lower() not in ("0", "false", "no", "off")
+# Управление мышью/клавиатурой через bash-инструмент Kilo (computer_use.py рядом с app.py).
+# Инсталлеры включают это по умолчанию; сам хелпер дополнительно требует COMPUTER_USE_ALLOW=1.
+COMPUTER_USE = os.environ.get("COMPUTER_USE", "0").strip().lower() not in ("0", "false", "no", "off")
 
 # Подключение к УЖЕ ОТКРЫТОМУ браузеру пользователя через CDP (Chrome DevTools Protocol).
 # Включается при BROWSER_MODE=cdp или непустом CDP_URL. Если подключиться не удалось —
@@ -1127,6 +1130,34 @@ def _serialize_tool_call(call: Any) -> Optional[str]:
     return TOOL_CALL_OPEN + _dumps({"name": name, "arguments": args}) + TOOL_CALL_CLOSE
 
 
+def _computer_use_instruction() -> str:
+    """Короткая инструкция для модели, как дёргать локальный computer_use.py через bash."""
+    if not COMPUTER_USE:
+        return ""
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    script = os.path.join(base_dir, "computer_use.py")
+    if not os.path.exists(script):
+        return ""
+    venv_python = os.path.join(
+        base_dir, ".venv", "Scripts", "python.exe" if os.name == "nt" else "python"
+    ) if os.name == "nt" else os.path.join(base_dir, ".venv", "bin", "python")
+    python = venv_python if os.path.exists(venv_python) else "python"
+    if os.name == "nt":
+        prefix = f"$env:COMPUTER_USE_ALLOW='1'; & \"{python}\" \"{script}\""
+    else:
+        prefix = f"COMPUTER_USE_ALLOW=1 \"{python}\" \"{script}\""
+    return (
+        "[COMPUTER USE]\n"
+        "Если пользователь явно просит управлять мышью, клавиатурой или экраном, "
+        f"используй bash-инструмент и команду: {prefix} <действие> ...\n"
+        "Действия: size | position | move X Y | click X Y [--button left|right|middle] [--clicks 1|2] | "
+        "scroll X Y AMOUNT | type \"текст\" | hotkey ctrl+c | press enter | wait SECONDS | screenshot [PATH].\n"
+        "screenshot только сохраняет PNG (модель картинку через этот чат не видит). "
+        "Кликай только по координатам от пользователя или известным из HTML/логов; "
+        "деструктивные действия (удаление, отправка, оплата) без подтверждения не делай."
+    )
+
+
 def messages_to_prompt(messages: Any, tools: Any = None, tool_choice: Any = "auto") -> str:
     """Собирает единый промпт для веб-чата из messages (с tools и role="tool")."""
     msgs = [m for m in (messages or []) if isinstance(m, dict)]
@@ -1153,6 +1184,10 @@ def messages_to_prompt(messages: Any, tools: Any = None, tool_choice: Any = "aut
         sections.append(tools_block)
     if system_parts:
         sections.append("[SYSTEM]\n" + "\n\n".join(system_parts))
+    if tools_block:
+        computer_block = _computer_use_instruction()
+        if computer_block:
+            sections.append(computer_block)
 
     for message in msgs:
         role = str(message.get("role") or "user").lower()

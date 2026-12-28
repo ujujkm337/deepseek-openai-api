@@ -43,6 +43,7 @@ else
   DEFAULT_CHAT_URL="https://chat.deepseek.com"
 fi
 export PROVIDER="$PROVIDER_INPUT"
+export COMPUTER_USE="1"
 if [ "$MENU_USED" = "1" ] || { [ -z "${CHAT_URL:-}" ] && [ -z "${DEEPSEEK_URL:-}" ]; }; then
   export CHAT_URL="$DEFAULT_CHAT_URL"
 fi
@@ -98,6 +99,7 @@ fuser -k 3080/tcp 2>/dev/null || true
 
 curl -fsSL "$REPO_RAW/app.py?t=$T" -o "$DIR/app.py"
 curl -fsSL "$REPO_RAW/requirements.txt?t=$T" -o "$DIR/requirements.txt"
+curl -fsSL "$REPO_RAW/computer_use.py?t=$T" -o "$DIR/computer_use.py"
 
 if [ ! -d "$DIR/.venv" ]; then
   python3 -m venv "$DIR/.venv"

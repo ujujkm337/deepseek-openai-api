@@ -191,6 +191,7 @@ Access Verification, а тело проверки пустое/не отобра
 | `PROVIDER` | `deepseek` | веб-провайдер: `deepseek` (`chat.deepseek.com`) или `qwen` (`chat.qwen.ai`); также работает `AI_PROVIDER`; в инсталлере задаёт пункт по умолчанию |
 | `SKIP_PROVIDER_CHOICE` | пусто | `1` — не показывать меню выбора провайдера в `install.ps1` / `install.sh` |
 | `SKIP_BROWSER_CHOICE` | пусто | `1` — не показывать меню выбора браузера в `install.ps1` / `install.sh` |
+| `COMPUTER_USE` | `0` (`1` в инсталлерах) | добавлять в промпт инструкцию управления мышью/клавиатурой через `computer_use.py` |
 | `CHAT_URL` | зависит от `PROVIDER` | адрес веб-чата; переопределяет значение по умолчанию для провайдера |
 | `DEEPSEEK_URL` | пусто | устаревший алиас `CHAT_URL` (используется, если `CHAT_URL` не задан) |
 | `MODEL_NAME` | `deepseek-web` / `qwen-web` | имя модели по умолчанию в зависимости от `PROVIDER` |
@@ -206,6 +207,13 @@ Access Verification, а тело проверки пустое/не отобра
 | `DELTA_TOOLS_REMINDER` | `1` | на дельта-шагах добавлять короткое напоминание формата `<<<TOOL_CALL>>>...` без повторной отправки всех схем инструментов |
 | `BROWSER_MODE` | пусто | `cdp` — подключаться к уже открытому Chrome пользователя через CDP вместо запуска локального Chromium |
 | `CDP_URL` | пусто | адрес CDP, например `http://127.0.0.1:9222`; если задан, включается режим CDP |
+
+Управление мышью: рядом с `app.py` лежит `computer_use.py` (PyAutoGUI). Если в промпте есть
+инструменты и включён `COMPUTER_USE`, модель может по просьбе пользователя вызывать через
+`bash`-инструмент команды `move/click/scroll/type/hotkey/press/wait/screenshot`. Мутирующие
+действия хелпер выполняет только при `COMPUTER_USE_ALLOW=1` (инструкция подставляет это сама).
+Скриншот лишь сохраняет PNG — через текстовый веб-чат модель картинку не видит, поэтому клики
+идут по координатам от пользователя/HTML/логов.
 
 Для режима CDP полностью закройте Chrome и запустите его с отладочным портом, затем укажите
 `BROWSER_MODE=cdp` или `CDP_URL=http://127.0.0.1:9222` перед запуском `app.py`:
@@ -234,7 +242,7 @@ BROWSER_MODE=cdp python app.py
 
 ```bash
 python -m py_compile app.py
-python test_api.py               # 70 тестов, unittest, без браузера и сети
+python test_api.py               # 74 теста, unittest, без браузера и сети
 # либо, если установлен pytest:
 pytest test_api.py -q
 ```

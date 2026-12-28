@@ -42,6 +42,8 @@ $chatUrl = $env:CHAT_URL
 if (-not $chatUrl) { $chatUrl = $env:DEEPSEEK_URL }
 Write-Host ""
 Write-Host "Выбран провайдер: $providerLabel ($chatUrl), модель: $env:MODEL_NAME"
+$env:COMPUTER_USE = "1"
+Write-Host "Управление мышью (computer_use.py): включено"
 
 # --- Выбор браузера: встроенный Chromium или обычный Chrome через CDP ---
 $browserChoiceDefault = "1"
@@ -113,6 +115,7 @@ Get-NetTCPConnection -LocalPort 3080 -ErrorAction SilentlyContinue | ForEach-Obj
 
 Invoke-WebRequest -Uri "$raw/app.py?t=$t" -OutFile (Join-Path $dir "app.py")
 Invoke-WebRequest -Uri "$raw/requirements.txt?t=$t" -OutFile (Join-Path $dir "requirements.txt")
+Invoke-WebRequest -Uri "$raw/computer_use.py?t=$t" -OutFile (Join-Path $dir "computer_use.py")
 
 $venv = Join-Path $dir ".venv"
 if (-not (Test-Path $venv)) {

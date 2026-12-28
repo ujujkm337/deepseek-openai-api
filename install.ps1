@@ -11,11 +11,10 @@ if (-not (Test-Path $venv)) {
   python -m venv $venv
 }
 $py = Join-Path $venv "Scripts\python.exe"
-$pip = Join-Path $venv "Scripts\pip.exe"
 $pw = Join-Path $venv "Scripts\playwright.exe"
 
-& $pip install -q --upgrade pip
-& $pip install -q -r (Join-Path $dir "requirements.txt")
+& $py -m pip install -q --upgrade pip
+& $py -m pip install -q -r (Join-Path $dir "requirements.txt")
 & $pw install chromium
 
 Write-Host ""
